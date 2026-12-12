@@ -4,7 +4,7 @@
 #include <vector>
 #include <cstddef>
 #include <NTL/ZZ_pX.h>
-#include "auxiliares/field.hpp"
+#include "protocolo_avss/auxiliares/field.hpp"
 
 /*
  * Alias para el anillo de polinomios univariados F_p[X].
@@ -12,9 +12,10 @@
 using Uni_Poly = NTL::ZZ_pX;
 
 /*
- * Representa el polinomio bivariado P(X,Y), de grado total como máximo t.
+ * Representa el polinomio bivariado P(X,Y) de F_t[X,Y]: grado como máximo t
+ * en X y como máximo t en Y (no grado total), como exige el paper (Sec. 2.2).
  * Lo representa como un vector de polinomios univariados:
- * P(X,Y) = suma desde i=0 hasta t de X^i*c_i(Y), con grado(c_i) <= t-i.
+ * P(X,Y) = suma desde i=0 hasta t de X^i*c_i(Y), con grado(c_i) <= t.
  * Se interpreta como un polinomio en X cuyos t+1 coeficientes c_i(Y) son
  * polinomios univariados en Y.
  */
@@ -39,11 +40,5 @@ BivPoly rand_biv_poly(size_t t);
 // Suma de polinomios y multiplicación por un escalar 
 BivPoly add(const BivPoly& a, const BivPoly& b);
 BivPoly scalar_mul(const BivPoly& p, const FieldElement& scalar);
-
-/*
- * Evaluaciones parciales: P(x_i,Y) y P(X,y_i)
- */
-Uni_Poly eval_X(const BivPoly& P, const FieldElement& x_i);
-Uni_Poly eval_Y(const BivPoly& P, const FieldElement& y_i);
 
 #endif // POLYNOMIAL_H

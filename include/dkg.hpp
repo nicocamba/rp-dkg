@@ -1,36 +1,44 @@
-#ifndef DKG_H
-#define DKG_H
+#ifndef DKG_PROTOCOL_H
+#define DKG_PROTOCOL_H
 
 #include <cstddef>
+#include <string>
 #include <vector>
-#include "auxiliares/field.hpp"
 
-/*
- * Resultado de la simulación centralizada del DKG.
- * Los secretos individuales y la clave global se incluyen únicamente
- * para poder inspeccionar y comprobar la demo; una DKG real no los revela.
- */
+#include "avss.hpp"
+#include "protocolo_avss/auxiliares/field.hpp"
+#include "protocolo_avss/auxiliares/system_parameters.hpp"
+
 struct DKGResult {
-    std::vector<FieldElement> dealer_secrets;
-    std::vector<std::vector<FieldElement>> dealer_shares;
-    std::vector<FieldElement> dealer_reconstructed_secrets;
-    std::vector<bool> dealer_reconstruction_matches;
-    std::vector<FieldElement> participant_shares;
-    FieldElement aggregate_secret;
-    FieldElement reconstructed_aggregate_secret;
-    bool reconstruction_matches_sum;
+    bool success = false;
+    NTL::ZZ prime;
+    std::vector<std::size_t> accepted_dealers;
+    std::vector<std::size_t> rejected_dealers;
+    std::vector<FieldElement> global_shares;
+    bool reconstruction_matches_secret = false;
+    std::string error;
+};
+
+/* Escenario DKG para activar fallos de Dealer y/o de emisor AVSS. */
+struct DKGFaultPlan {
+    std::vector<std::size_t> byzantine_party_ids;
+    std::vector<std::size_t> dealers_with_invalid_proof;
+    // Etapa 6: Dealers que mandan una fila privada mala a las parties de
+    // avss_participant_faults.bad_row_receivers (para los demás Dealers no se aplica).
+    std::vector<std::size_t> dealers_sending_bad_rows;
+    AVSSFaultPlan avss_participant_faults;
 };
 
 /*
- * Simula un DKG honesto con n instancias AVSS activas: cada participante
- * muestrea un secreto de F_p y prepara un Deal completo; después se procesan
- * las fases Deal, Echo y Ready de todas las instancias. Cada participante
- * suma las contribuciones que recibió.
+ * Simula el DKG secuencial del documento: cada party inicia AVSS como Dealer
+ * y se detiene al aceptar t+1 Dealers.
+ */
+/*
+ * `mode`: prueba de proximidad de cada AVSS (cambio 10). Por defecto, la que
+ * corresponde a SYSTEM_PARTICIPANTS (exacta con n pequeño).
  */
 DKGResult run_dkg(
-    std::size_t n,
-    std::size_t threshold,
-    const std::vector<FieldElement>& x_coords
-);
+    const DKGFaultPlan& faults = {},
+    ProximityMode mode = default_proximity_mode(SYSTEM_PARTICIPANTS));
 
-#endif // DKG_H
+#endif // DKG_PROTOCOL_H

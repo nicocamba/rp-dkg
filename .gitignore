@@ -1,0 +1,21 @@
+# Build output
+build/
+build-*/
+cmake-build-*/
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Course deliverables (S3 report and slides): kept locally, not part of the code
+docs/informe_s3/
+docs/presentacion_s3/

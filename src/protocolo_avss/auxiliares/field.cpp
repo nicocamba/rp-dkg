@@ -1,4 +1,4 @@
-#include "auxiliares/field.hpp"
+#include "protocolo_avss/auxiliares/field.hpp"
 #include <stdexcept>
 #include <vector>
 
@@ -55,7 +55,9 @@ void seed_rng() {
 } // anonymous namespace
 
 void init_field(const NTL::ZZ& prime) {
+    // Fija el módulo global de NTL; desde aquí, cada FieldElement se opera módulo prime.
     NTL::ZZ_p::init(prime);
+    // Cada nueva inicialización obtiene entropía nueva del sistema operativo.
     seed_rng();
     is_init = true;
 }
@@ -66,6 +68,7 @@ FieldElement random_element() {
             "error: the field is not initialized.");
     }
     FieldElement x;
+    // NTL genera un residuo uniforme en {0,...,p-1} usando el generador ya sembrado.
     NTL::random(x);
     return x;
 }

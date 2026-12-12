@@ -1,109 +1,237 @@
-# AVSS mínimo y prototipo DKG honesto
+# Hash-Based Asynchronous VSS for a Post-Quantum DKG
 
-Esta carpeta contiene el núcleo matemático y de protocolo de la implementación de la tesis, una demo AVSS (`avss_demo`) y un prototipo DKG honesto (`dkg_demo`). Se han dejado fuera las figuras, los ejecutables precompilados, los benchmarks y las pruebas unitarias.
+C++ implementation of the bivariate, hash-based **Asynchronous Verifiable Secret Sharing (AVSS)** protocol of Augot, Blazy, Delavenne and Mallordy (AFRICACRYPT 2025). It is the building block for a **post-quantum Distributed Key Generation (DKG)**: a way for `n` parties to create a shared secret key that no single party ever holds. The DKG is the next step.
 
-Fuente: [Lyna27/projet-avss](https://github.com/Lyna27/projet-avss). La carpeta conserva el algoritmo de ese repositorio; `src/auxiliares/field.cpp` incluye únicamente una adaptación del origen de aleatoriedad para Windows.
+The code started from [Lyna27/projet-avss](https://github.com/Lyna27/projet-avss). An audit found four working attacks against that code. The protocol was then rebuilt step by step until all four attacks fail and the implementation follows the paper. Every attack is now a regression test.
 
-## Qué implementa
+This is part of the research project *Post-Quantum Secret Key Sharing: Algebraic Constructions and Applications to Resource-constrained Environments* (ISAE-SUPAERO).
 
-1. **Campo finito y polinomios.** Trabaja en `F_p` con NTL. El Dealer crea un polinomio bivariado `φ(X,Y)` de grado total como máximo `t`, con `φ(0,0)=s`, y un polinomio aleatorio de máscara `r(X,Y)`.
-2. **Deal.** Evalúa ambos polinomios en los puntos de los participantes. Forma los shares privados `aᵢⱼ=φ(xᵢ,xⱼ)` y `bᵢⱼ=r(xᵢ,xⱼ)`; construye compromisos Merkle; deriva `α` con Fiat–Shamir; forma `ψ=φ+αr`; y construye la prueba de proximidad.
-3. **GetShare.** Cada participante valida el mensaje del Dealer, intercambia subshares con pruebas Merkle mediante mensajes `Echo`, aplica los umbrales `Ready` y reconstruye por interpolación sus polinomios locales `φ(X,xᵢ)` y `r(X,xᵢ)`.
-4. **Comprobaciones de la demo.** `avss_main.cpp` verifica la prueba, los caminos Merkle y que una interpolación de `t+1` participantes recupere el secreto de ejemplo. También imprime las filas de shares, raíces de compromiso, resultado de las verificaciones, tiempo y número de hashes.
-5. **Prototipo DKG honesto.** `dkg_main.cpp` simula que cada participante escoge independientemente un elemento aleatorio de `F_p` y prepara un `Deal` AVSS completo para su contribución: sus propios `φᵢ`, `rᵢ`, matrices `Aᵢ` y `Bᵢ`, compromisos, prueba de proximidad y mensajes privados. Después se procesan las fases `Deal`, `Echo` y `Ready` de las `n` instancias AVSS activas. La demo interpola las shares de cada dealer para comprobar que recupera su secreto y luego interpola las shares agregadas para comprobar que recupera la suma de los secretos.
+> **Project status:** research prototype. All parties run in one process and messages are delivered by a simulator, not a network. The AVSS is complete and tested against Byzantine behaviour. The asynchronous DKG around it (reliable broadcast, agreement on the set of dealers) is designed but not implemented yet. This code has not been reviewed by a third party and must not be used to protect real secrets.
 
-## Alcance y límites
+## Why this exists
 
-- Es una **simulación en un solo proceso**: `avss_main.cpp` y `dkg_main.cpp` pasan las estructuras de mensajes directamente entre funciones. No implementa sockets, temporizadores ni una red satelital real. En el DKG, los mensajes y estados se indexan por `[dealer][participante]` para mantener separadas las `n` instancias.
-- Cada instancia AVSS conserva matrices `n×n`: las filas y columnas representan las evaluaciones en los `n` puntos de los participantes. La diagonal contiene la parte que el propio dealer/participante conserva localmente; los mensajes `Echo` se envían a los otros `n−1` participantes. No se elimina esa fila o columna de las matrices.
-- `dkg_demo` es por ahora un prototipo con todos los participantes honestos: incluye las contribuciones de todos y no implementa aún el acuerdo de un conjunto común de dealers válidos ante fallos o mensajes maliciosos. La demo imprime las contribuciones y la suma para permitir inspeccionar el cálculo; una DKG real no revela esos valores.
-- Implementa el AVSS sobre un **escalar de un campo primo**. No implementa el KEM HQC, la clave HQC como vector de bits, ni los decodificadores Reed–Muller/Reed–Solomon de la parte de descifrado distribuido.
-- La fase `Recover` del protocolo no está implementada. La interpolación que aparece en la demo es una comprobación de reconstrucción, no el protocolo `Recover`.
-- Los valores por defecto (`p=7919`, `n=10`, `t=3`, `s=62`) son para demostración, no parámetros criptográficos de producción.
-- Para esta demo se exige `n > 3t`; `p` debe ser primo y mayor que `n`, para que los puntos `1,...,n` sean distintos en `F_p`.
+The final goal is **threshold decryption for HQC**, the code-based KEM selected by NIST for post-quantum standardisation. In a threshold scheme the secret key is split among `n` parties, and any `t + 1` of them can decrypt together, while `t` or fewer learn nothing. Someone has to create that split key without ever seeing it whole. That is the role of a DKG, and every DKG is built on a **verifiable secret sharing** primitive.
 
-## Organización del proyecto
+Classical VSS schemes (Feldman, Pedersen) rely on discrete logarithms, which a quantum computer breaks. This AVSS uses **only a hash function** (SHA-256), so it stays secure against quantum attackers. It is also **asynchronous**: it makes no assumption about message delays, and it tolerates up to `t` malicious parties, possibly including the dealer.
+
+## What the protocol guarantees
+
+With `n` parties, at most `t` of them corrupt (the dealer may be one of them):
+
+- **Secrecy.** If the dealer is honest, the `t` corrupt parties learn nothing about the secret.
+- **Strong commitment.** If any honest party accepts the dealer, all honest parties end with shares of one single secret, even if the dealer and its accomplices cheat.
+- **Termination.** If the dealer is honest, or if one honest party finishes, every honest party finishes, whatever the network delays.
+
+## How it works
 
 ```text
-AVSS/
-├── avss_main.cpp          # Demo AVSS original de Lyna
-├── dkg_main.cpp           # Punto de entrada de la demo DKG
-├── include/
-│   ├── deal.hpp           # Declaración del Dealer AVSS
-│   ├── getshare.hpp       # Declaración de GetShare
-│   ├── dkg.hpp            # Declaración del coordinador DKG
-│   └── auxiliares/        # Declaraciones de las funciones de apoyo
-├── src/
-│   ├── deal.cpp           # Protocolo Deal
-│   ├── getshare.cpp       # Protocolo GetShare
-│   ├── dkg.cpp            # Coordinación de las n instancias AVSS
-│   └── auxiliares/        # Campo, polinomios, Merkle y prueba de proximidad
-└── CMakeLists.txt         # Instrucciones para compilar los ejecutables
+Dealer                                            Party P_i (one of n)
+------                                            --------------------
+secret s
+  |
+  v
+phi(X,Y), degree <= t in X and in Y, phi(0,0) = s
+r(X,Y), random mask of the same shape
+  |
+  |  Merkle-commit every row of phi and of r
+  |  alpha = Hash(context || commitments)        (Fiat–Shamir)
+  |  psi = phi + alpha * r
+  |  proof that psi has degree <= t in X and Y   (exact check or bivariate FRI)
+  |
+  |-- broadcast: commitments, proof ------------> check the proof
+  |-- private:   row i of phi and of r ---------> check the row against its commitment
+                                                         |
+                       Echo: P_j sends P_i the value     |
+                       phi(x_j, x_i) + 3 Merkle paths <--+--> each Echo is opened against
+                                                         |    the committed rows of phi, r, psi
+                                                         v
+                                                  enough valid Echo -> Ready
+                                                  2t+1 Ready -> rebuild column phi(X, x_i)
+                                                         |
+                                                         v
+                                                  share_i = phi(0, x_i)
 ```
 
-Los dos archivos del nivel principal son los programas que puedes ejecutar. `Deal`, `GetShare` y `DKG` quedan juntos directamente en `src/`, porque coordinan el protocolo. La carpeta `auxiliares/` agrupa las herramientas que usan esos algoritmos: campo finito y polinomios, Merkle y prueba de proximidad. `include/` refleja la misma separación para las declaraciones.
+The shares `phi(0, x_1), ..., phi(0, x_n)` lie on one polynomial of degree `t` whose value at 0 is `s`. This is a Shamir sharing of `s`, obtained without trusting the dealer. The mask `r` hides `phi`. The challenge `alpha`, computed only after `phi` and `r` are committed, stops the dealer from using the mask to hide a bad `phi`.
 
-| Archivo | Función |
+The dealer proves the degree of `psi` in one of two ways:
+
+- **Exact mode** (default when `n < 512`): the dealer publishes the whole `n x n` matrix of `psi`, and every party checks with an FFT that each row and column has degree at most `t`. It has no error probability and is cheaper for small `n`.
+- **FRI mode** (default when `n >= 512`): a bivariate FRI proof ([ABN23, §7.3], as the paper specifies), which only shows that `psi` is *close* to a valid polynomial. Shares are therefore decoded with Berlekamp–Welch instead of plain interpolation.
+
+The simulated DKG on top runs one AVSS per dealer and adds up the shares of the accepted dealers. Each party then holds a share of the sum of their secrets.
+
+## From the original code to this one
+
+The audit wrote four concrete attacks (proofs of concept, in [`audit/poc_attacks.cpp`](audit/poc_attacks.cpp)) against the original code. All four worked. None works now.
+
+| Property | Original | Now |
+|---|---|---|
+| Secret hidden from `t` corrupt parties | No (PoC 1: `phi` had too few coefficients) | Yes |
+| Merkle openings bound to a position | No (PoC 2) | Yes, with domain separation |
+| Dealer proves the degree of what it shares | No (PoC 3: only `t+1` fixed columns were checked) | Yes: exact check or bivariate FRI |
+| Fiat–Shamir bound to session, dealer and every commitment | Partly | Yes, one transcript |
+| Echo values bound to a commitment | No (PoC 4: dealer and accomplice inject a wrong value) | Yes |
+| Correct shares despite wrong values | No (blind interpolation) | Yes (exact check, or online decoding) |
+| Robust to asynchronous delivery and malicious Echo | No | Yes |
+| Tests | 5 honest scenarios | 18 tests, each scenario in both modes |
+
+Main changes, in order:
+
+1. **Field and domain.** A 128-bit prime `p = 2^128 - 2^68 - 2^67 - 2^66 + 1` with `2^66` dividing `p - 1`. The evaluation points are the roots of unity `x_i = ω^i`, which the FRI and the FFT need.
+2. **Fiat–Shamir transcript.** One hash chain absorbs the session id, the dealer index, `n`, `t`, `p`, the points and every commitment, in order. A deal is valid in one session, for one dealer only.
+3. **Bivariate FRI** as specified by the paper, replacing a check that looked at only `t + 1` columns.
+4. **Committed Echo values.** Each Echo value is opened against the committed row of `phi`. Without this, the degree proof on `psi` said nothing about the values that make up the shares.
+5. **Decoding.** In FRI mode, shares are decoded with Berlekamp–Welch over every received value, and `n >= 4t + 1` is required so that decoding always terminates.
+6. **Asynchronous robustness.** The Echo sender comes from the authenticated channel, early Echo messages are buffered, and a party with a bad private row still recovers its share from the others.
+7. **Exact mode, FFT, `alpha != 0`.** The cheaper exact check for small groups; an `O(n^2 log n)` FFT for evaluation and degree checks; and the rule `alpha != 0` (with `alpha = 0`, publishing `psi` would reveal `phi`).
+
+The full reasoning behind each change, with the attacks, the deviations from the paper and the open problems, is in [`Registro_de_cambios.pdf`](Registro_de_cambios.pdf) (in Spanish).
+
+### Deviations from the paper's figures
+
+- **A.** The paper runs the proximity proof on column commitments, while parties check rows, and nothing links the two. Here the FRI runs directly on the row commitments that parties use.
+- **B.** The paper commits to `phi` but never opens that commitment, which allows PoC 4. Here every Echo value is opened against it.
+- **C, D, E** (FRI mode only). Decode instead of interpolating, send Ready after `n - t` valid Echo with `n >= 4t + 1`, and check the degree of one's own row. Together they guarantee that decoding succeeds and terminates.
+
+A and B are our reading of the figures as written. They still need to be confirmed with the authors.
+
+## Parameters
+
+| | Value |
 |---|---|
-| `avss_main.cpp` | Orquesta y muestra la ejecución de Deal y GetShare; hace las comprobaciones finales. |
-| `dkg_main.cpp` | Ejecuta la demo DKG honesta y muestra contribuciones, shares individuales y shares agregadas. |
-| `include/dkg.hpp`, `src/dkg.cpp` | Prepara una instancia AVSS por dealer, procesa las fases y suma las contribuciones. |
-| `include/auxiliares/field.hpp`, `src/auxiliares/field.cpp` | Tipo `FieldElement`, inicialización de `F_p` y muestreo aleatorio. En Windows usa CNG; en macOS/Linux usa `/dev/urandom`. |
-| `include/auxiliares/polynomial.hpp`, `src/auxiliares/polynomial.cpp` | Representación, generación, evaluación y operaciones con polinomios bivariados. |
-| `include/auxiliares/merkle.hpp`, `src/auxiliares/merkle.cpp` | SHA-256, árboles Merkle, compromisos y verificación de caminos. |
-| `include/auxiliares/proximity_proof.hpp`, `src/auxiliares/proximity_proof.cpp` | Prueba de proximidad, desafío Fiat–Shamir y aperturas Merkle. |
-| `include/deal.hpp`, `src/deal.cpp` | Mensajes y algoritmo del Dealer para el AVSS. |
-| `include/getshare.hpp`, `src/getshare.cpp` | Estado de cada participante, mensajes Echo/Ready y reconstrucción de shares. |
-| `CMakeLists.txt` | Compila las demos con C++17, NTL y GMP; añade la biblioteca del sistema necesaria para aleatoriedad en Windows. |
+| Field | `F_p`, `p = 2^128 - 2^68 - 2^67 - 2^66 + 1` (128 bits, 2-adicity 66) |
+| Parties and threshold | `n = 16`, `t = 3` |
+| Evaluation points | `x_i = ω^i`, with `ω` of order exactly `n` |
+| Hash | SHA-256 (own implementation, FIPS 180-4), Merkle trees with domain separation |
+| Requirements | `n` a power of 2; exact mode `n >= 3t + 1`; FRI mode `n >= 4t + 1` and `t + 1` a power of 2 |
+| FRI queries | 1067, for a soundness error below `2^-128` (paper, eq. 27) |
 
-## Dependencias
+With `n = 16`, the exact mode accepts up to `t = 5`.
 
-Se necesitan un compilador C++17, CMake, Ninja, NTL y GMP. En Windows, una combinación sencilla es [MSYS2](https://www.msys2.org/) **UCRT64**: instala las dependencias desde su terminal UCRT64 para que compilador y bibliotecas usen la misma toolchain.
+## Performance
 
-```sh
-pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-ntl mingw-w64-ucrt-x86_64-gmp
+One AVSS instance, unoptimised build, in milliseconds. "Receive" is the work of one party when the deal arrives.
+
+| n | t | Deal (exact) | Deal (FRI) | Receive (exact) | Receive (FRI) |
+|---|---|---|---|---|---|
+| 16 | 3 | 2 | 6 | 1.4 | 12 |
+| 64 | 15 | 29 | 50 | 16 | 51 |
+| 256 | 63 | 502 | 761 | 265 | 137 |
+| 512 | 127 | 2173 | 2985 | 980 | 179 |
+
+Before the FFT, the deal for `n = 256` took 43 s. For `n = 16`, the exact proof is 4 KB, against 39 KB for the FRI proof.
+
+## Repository layout
+
+```text
+.
+├── avss_main.cpp                  # Demo: one AVSS instance
+├── dkg_main.cpp                   # Demo: simulated DKG on top of AVSS
+├── include/
+│   ├── avss.hpp                   # AVSS interface and fault plan for tests
+│   ├── dkg.hpp                    # DKG interface
+│   └── protocolo_avss/
+│       ├── deal.hpp               # Dealer
+│       ├── getshare.hpp           # Party: deal check, Echo, Ready, share
+│       └── auxiliares/            # Building blocks
+│           ├── field.hpp          #   F_p and randomness
+│           ├── domain.hpp         #   roots of unity ω^i
+│           ├── ntt.hpp            #   FFT over the domain
+│           ├── polynomial.hpp     #   univariate and bivariate polynomials
+│           ├── reed_solomon.hpp   #   degree checks, Berlekamp–Welch
+│           ├── merkle.hpp         #   SHA-256 and Merkle trees
+│           ├── transcript.hpp     #   Fiat–Shamir transcript
+│           ├── fri_bivariate.hpp  #   bivariate FRI
+│           └── system_parameters.hpp
+├── src/                           # Implementations, same structure
+├── tests/                         # Byzantine scenarios and unit tests
+├── audit/poc_attacks.cpp          # The four audit attacks, run as a test
+├── docs/
+│   ├── registro_cambios.html      # Source of the change log
+│   └── generar_pdf.sh             # Rebuilds the PDF with headless Edge/Chrome
+├── Registro_de_cambios.pdf        # Change log (Spanish)
+└── CMakeLists.txt
 ```
 
-Referencias de paquetes: [NTL para UCRT64](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-ntl) y [GMP para UCRT64](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-gmp).
+Code comments are in Spanish.
 
-## Compilar y ejecutar en Windows
+## Requirements
 
-Abre la terminal **MSYS2 UCRT64** y ejecuta:
+- A C++17 compiler (GCC or Clang)
+- CMake 3.20 or later and Ninja
+- [NTL](https://libntl.org/) and GMP
+
+On Windows, install them with [MSYS2](https://www.msys2.org/) and work from the **UCRT64** shell:
 
 ```sh
-cd /c/Users/nicpr/Desktop/AVSS
-cmake -S . -B build -G Ninja
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake \
+  mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-ntl mingw-w64-ucrt-x86_64-gmp
+```
+
+On Debian or Ubuntu:
+
+```sh
+sudo apt install g++ cmake ninja-build libntl-dev libgmp-dev
+```
+
+## Build and run
+
+From the repository root:
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-./build/avss_demo.exe
+./build/avss_demo        # one AVSS instance
+./build/dkg_demo         # simulated DKG
+ctest --test-dir build --output-on-failure
 ```
 
-Para ejecutar el prototipo DKG honesto:
+On Windows the executables end in `.exe`.
 
-```sh
-./build/dkg_demo.exe
-```
+`avss_demo` prints the prime, the share of each party and whether `t + 1` shares rebuild the secret. `dkg_demo` prints the accepted dealers, each party's global share and the same reconstruction check. Neither prints a secret: the comparison is done internally.
 
-Se pueden pasar `n`, `t` y `p` en ese orden:
+## Tests
 
-```sh
-./build/avss_demo.exe 10 3 7919
-```
+`ctest` runs 18 tests. Each Byzantine scenario runs once in exact mode and once in FRI mode, with three corrupt parties out of sixteen:
 
-El DKG acepta los mismos parámetros:
+- **Dealer attacks:** invalid proofs, private rows that do not match their commitment, deals that arrive late.
+- **Party attacks:** withheld Echo, forged Echo, Echo that differ by recipient, early and repeated Ready.
+- **The four audit attacks** (`test_poc_attacks`): the test fails if any of them works again.
+- **Unit tests** for the field and domain, the transcript, Merkle position binding, the FFT, Reed–Solomon decoding and the bivariate FRI.
 
-```sh
-./build/dkg_demo.exe 10 3 7919
-```
+[`tests/README.md`](tests/README.md) describes what each test checks.
 
-En macOS/Linux, con NTL y GMP instalados, los mismos comandos CMake compilan la demo; el ejecutable suele llamarse `build/avss_demo`.
+These tests show that specific attacks fail. They are not a proof of security.
 
-## Qué observar al ejecutarlo
+## Limitations
 
-- Las matrices de evaluaciones `aᵢⱼ` y `bᵢⱼ` que representan el share y la máscara.
-- Las raíces Merkle públicas y la prueba de proximidad.
-- La aceptación/rechazo del Dealer y la validación de los mensajes Echo.
-- La propagación de Ready y la reconstrucción de `φ(X,xᵢ)`, `r(X,xᵢ)` y `s=φ(0,0)`.
-- En `dkg_demo`, la comprobación `Valid` para el secreto de cada dealer y para la reconstrucción final frente a la suma de todos los secretos.
-- El tiempo total y el contador de hashes.
+- **Single process.** There are no sockets and no real asynchrony: a simulator delivers the messages, in orders chosen by the tests.
+- **The DKG is a sequential simulation.** It accepts the first `t + 1` dealers whose AVSS succeeds. A real asynchronous DKG needs the parties to agree on that set despite malicious parties and delays. This requires reliable broadcast, asynchronous common subset (ACS), binary agreement and a hash-based common coin. The design is in section 6 of the change log; the code is not written yet.
+- **Merkle leaves have no salt.** This is fine for random field elements, but not for low-entropy values such as HQC key bits.
+- **Scalar secrets only.** The structured secret key of HQC (a sparse binary vector) is not shared yet.
+- **No independent review.** The deviations from the paper still need to be confirmed with its authors.
 
-El código sirve para estudiar el flujo del protocolo y sus verificaciones. No debe interpretarse como una implementación completa del descifrado HQC ni como una configuración lista para producción.
+## Roadmap
+
+1. Asynchronous DKG: reliable broadcast, ACS with binary agreement and a hash-based common coin, and a concurrent simulator.
+2. Systematic security analysis of the complete DKG.
+3. Distributed generation of a key with the structure HQC needs.
+
+## References
+
+- D. Augot, O. Blazy, H. Delavenne, B. Mallordy. *Bivariate Proximity Test-Based Asynchronous Verifiable Secret Sharing*. AFRICACRYPT 2025.
+- D. Augot, S. Bordage, J. Nardi (ABN23). *Efficient Multivariate Low-Degree Tests via Interactive Oracle Proofs of Proximity for Polynomial Codes*. Designs, Codes and Cryptography 91(3), 2023 (bivariate FRI, §7.3).
+- E. Ben-Sasson, I. Bentov, Y. Horesh, M. Riabzev. *Fast Reed–Solomon Interactive Oracle Proofs of Proximity* (FRI). ICALP 2018.
+- E. Ben-Sasson, S. Kopparty, S. Saraf (BKS18). *Worst-Case to Average Case Reductions for the Distance to a Code*. ECCC TR18-090, 2018 (correlated agreement).
+- E. Ben-Sasson, D. Carmon, Y. Ishai, S. Kopparty, S. Saraf. *Proximity Gaps for Reed–Solomon Codes*. J. ACM 70(5), 2023.
+- G. Bracha. *Asynchronous Byzantine Agreement Protocols*. Information and Computation, 1987.
+- M. Ben-Or, R. Canetti, O. Goldreich. *Asynchronous Secure Computation*. STOC 1993 (online error correction).
+- D. Bernhard, O. Pereira, B. Warinschi. *How Not to Prove Yourself: Pitfalls of the Fiat–Shamir Heuristic*. ASIACRYPT 2012.
+- HQC: [pqc-hqc.org](https://pqc-hqc.org/).
+
+## Provenance and license
+
+This repository is a fork of [Lyna27/projet-avss](https://github.com/Lyna27/projet-avss). The original code, by Lyna Ouali, implements the same paper and served as the starting point. Most of it has since been rewritten; [`Registro_de_cambios.pdf`](Registro_de_cambios.pdf) lists each change and why it was made.
+
+No open-source license is included, because the original repository does not grant one.
