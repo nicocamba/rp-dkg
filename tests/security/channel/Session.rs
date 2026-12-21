@@ -1,0 +1,117 @@
+//! Entry point CH-MSG: a sealed message cannot be read, changed, replayed or redirected.
+
+use crate::common::SessionSetup::channel_pair;
+use dkg_avss::channel::ChannelError;
+use dkg_avss::channel::session::OVERHEAD_BYTES;
+
+/// Covers: CH-MSG.LEAK.
+#[test]
+fn content_is_hidden_and_overhead_is_small() {
+    let (mut a, _) = channel_pair();
+    let content = b"the private row a_i(Y), b_i(Y) of party B";
+    let sealed = a.seal(b"session 7, AVSS of P_1", content);
+    assert!(!sealed.ciphertext.windows(8).any(|w| content.windows(8).any(|c| c == w)));
+    assert_eq!(sealed.wire_bytes(), content.len() + OVERHEAD_BYTES);
+}
+
+/// Covers: CH-MSG.FORGE.
+#[test]
+fn a_changed_bit_is_detected() {
+    let (mut a, mut b) = channel_pair();
+    let mut sealed = a.seal(b"h", b"Echo");
+    sealed.ciphertext[0] ^= 1;
+    assert_eq!(b.open(b"h", &sealed), Err(ChannelError::Tampered));
+}
+
+/// Covers: CH-MSG.FORGE.
+#[test]
+fn a_changed_header_is_detected() {
+    // The same message cannot be passed off as one of another session or round.
+    let (mut a, mut b) = channel_pair();
+    let sealed = a.seal(b"session 1, round 2", b"Ready");
+    assert_eq!(b.open(b"session 1, round 3", &sealed), Err(ChannelError::Tampered));
+    assert_eq!(b.open(b"session 1, round 2", &sealed).unwrap(), b"Ready");
+}
+
+/// Covers: CH-MSG.SPOOF.
+#[test]
+fn the_wrong_direction_does_not_open() {
+    // Each direction has its own key: A cannot open its own messages.
+    let (mut a, _) = channel_pair();
+    let sealed = a.seal(b"h", b"m");
+    assert_eq!(a.open(b"h", &sealed), Err(ChannelError::Tampered));
+}
+
+/// Covers: CH-MSG.REPLAY, CH-MSG.DUP, CH-MSG.ORDER.
+#[test]
+fn replays_are_rejected_and_reordering_is_fine() {
+    let (mut a, mut b) = channel_pair();
+    let msgs: Vec<_> = (0..5).map(|k| a.seal(b"h", &[k])).collect();
+    // Delivered out of order: all accepted once.
+    for k in [3, 0, 4, 1, 2] {
+        assert_eq!(b.open(b"h", &msgs[k]).unwrap(), vec![k as u8]);
+    }
+    for m in &msgs {
+        assert_eq!(b.open(b"h", m), Err(ChannelError::Replayed));
+    }
+}
+
+/// Covers: CH-MSG.FORGE, CH-MSG.OMIT.
+#[test]
+fn a_forged_message_does_not_burn_its_counter() {
+    // A tampered message with counter c is rejected, and the real message c still opens.
+    let (mut a, mut b) = channel_pair();
+    let real = a.seal(b"h", b"m");
+    let mut fake = real.clone();
+    fake.ciphertext[1] ^= 0x80;
+    assert_eq!(b.open(b"h", &fake), Err(ChannelError::Tampered));
+    assert_eq!(b.open(b"h", &real).unwrap(), b"m");
+}
+
+/// Covers: CH-MSG.REPLAY.
+#[test]
+fn only_one_end_ratcheting_breaks_the_channel() {
+    let (mut a, mut b) = channel_pair();
+    a.ratchet();
+    let sealed = a.seal(b"h", b"m");
+    assert_eq!(b.open(b"h", &sealed), Err(ChannelError::Tampered));
+}
+
+/// Covers: CH-MSG.MALF.
+#[test]
+fn truncated_or_empty_messages_are_rejected() {
+    use dkg_avss::channel::session::SealedMessage;
+    let (mut a, mut b) = channel_pair();
+    let sealed = a.seal(b"h", b"some content");
+    for len in [0, 1, 15, 16, sealed.ciphertext.len() - 1] {
+        let cut = SealedMessage { counter: sealed.counter, ciphertext: sealed.ciphertext[..len].to_vec() };
+        assert!(matches!(b.open(b"h", &cut), Err(ChannelError::Tampered)), "{len} bytes");
+    }
+    let longer = SealedMessage { counter: sealed.counter, ciphertext: [sealed.ciphertext.clone(), vec![0]].concat() };
+    assert!(matches!(b.open(b"h", &longer), Err(ChannelError::Tampered)));
+    for counter in [u64::MAX, u64::MAX - 1, 1 << 63] {
+        let odd = SealedMessage { counter, ciphertext: sealed.ciphertext.clone() };
+        assert!(matches!(b.open(b"h", &odd), Err(ChannelError::Tampered)), "counter {counter}");
+    }
+    assert_eq!(b.open(b"h", &sealed).unwrap(), b"some content", "the real one still opens");
+    // An empty content is fine: only the tag travels.
+    let empty = a.seal(b"h", b"");
+    assert_eq!(b.open(b"h", &empty).unwrap(), b"");
+}
+
+/// Covers: CH-MSG.FLOOD.
+#[test]
+fn forged_messages_leave_no_trace() {
+    use dkg_avss::channel::session::SealedMessage;
+    let (mut a, mut b) = channel_pair();
+    // 5000 forged messages with every counter the real ones will use.
+    for counter in 0..5000u64 {
+        let fake = SealedMessage { counter: counter % 50, ciphertext: vec![counter as u8; 40] };
+        assert!(b.open(b"h", &fake).is_err());
+    }
+    // None of them used a counter up: the 50 real messages all open.
+    for k in 0..50u8 {
+        let sealed = a.seal(b"h", &[k]);
+        assert_eq!(b.open(b"h", &sealed).unwrap(), vec![k]);
+    }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "dkg_avss"
+version = "0.1.0"
+edition = "2024"
+description = "Hash-based, post-quantum distributed key generation: a bivariate AVSS with Merkle commitments and a proximity proof, signature-free consensus and HQC + Ascon channels"
+repository = "https://github.com/nicocamba/rp-dkg"
+publish = false
+
+[dependencies]
+# Prime field F_p with fixed-width Montgomery arithmetic (two 64-bit words).
+ark-ff = "0.5"
+ascon-aead = "0.6.1"
+hkdf = "0.12"
+hqc-kem = "0.1.0-rc.3"
+# Randomness: rand 0.8 is the version used by ark-ff 0.5 (UniformRand).
+rand = "0.8"
+# Audited SHA-256 (RustCrypto) instead of the hand-written C++ implementation.
+sha2 = "0.10"
+# Wipes secrets from memory when they are dropped (change 21). Already used by
+# ark-ff and the RustCrypto crates, so it adds nothing new to the build.
+zeroize = "1.8"
+
+[profile.release]
+# Cross-crate optimisation: ark-ff gets inlined into our code.
+lto = "thin"
+codegen-units = 1
+
+[profile.test]
+# The tests run thousands of FRI queries: unoptimised they would be much slower.
+opt-level = 3
+
+[lints.clippy]
+# Index loops (for i in 0..n) follow the paper's notation (rows i, columns j);
+# they are preferred over chained iterators for readability.
+needless_range_loop = "allow"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"

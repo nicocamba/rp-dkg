@@ -1,0 +1,328 @@
+# Attack matrix: entry point x manipulation.
+#
+# One line per cell:   ENTRY.MANIPULATION | status | what must happen
+#   status  test    a test must cover it (tag the test with `/// Covers: ENTRY.MANIPULATION`)
+#           n/a     the manipulation makes no sense here; the text says why
+#           future  needs code that does not exist yet (wire codec, real network)
+#
+# Threat model: up to t corrupt parties that run any code and send any
+# message through their authenticated channels, plus a network that delays,
+# reorders, drops (until GST) and duplicates messages. Out of scope for now:
+# breaking SHA-256 / HQC / Ascon, side channels, physical access.
+#
+# Manipulations:
+#   OMIT   send nothing, or send to only some parties
+#   DUP    send the same message again
+#   ORDER  send it too early or too late, or in another order
+#   FORGE  send content that parses but is wrong
+#   EQUIV  send different content to different parties
+#   SPOOF  pretend to be another party (or the wrong role)
+#   REPLAY reuse a valid message from another session, instance, position or view
+#   MALF   send content of the wrong shape (sizes, indices, ranges)
+#   FLOOD  send many messages to exhaust memory or time
+#   LEAK   what the honest messages reveal to the corrupt parties
+
+# ---------------------------------------------------------------- primitives
+PR-MERKLE.OMIT   | n/a  | local function: nothing to omit
+PR-MERKLE.DUP    | n/a  | local function
+PR-MERKLE.ORDER  | n/a  | local function
+PR-MERKLE.FORGE  | test | an opening of a value other than the committed one does not verify
+PR-MERKLE.EQUIV  | n/a  | local function
+PR-MERKLE.SPOOF  | n/a  | local function
+PR-MERKLE.REPLAY | test | an opening only verifies at its own position
+PR-MERKLE.MALF   | test | a path of the wrong length or a position >= n is rejected, without panicking
+PR-MERKLE.FLOOD  | n/a  | cost is fixed by the length check (MALF)
+PR-MERKLE.LEAK   | n/a  | the leaves are uniform field elements: a hash of them reveals nothing usable
+
+PR-FS.OMIT       | n/a  | local function
+PR-FS.DUP        | n/a  | local function
+PR-FS.ORDER      | n/a  | local function
+PR-FS.FORGE      | test | any change in any absorbed input changes the challenge
+PR-FS.EQUIV      | n/a  | local function
+PR-FS.SPOOF      | n/a  | local function
+PR-FS.REPLAY     | test | the protocol label and the session separate the challenges
+PR-FS.MALF       | test | the encoding is injective: "ab"+"c" and "a"+"bc" give different challenges
+PR-FS.FLOOD      | n/a  | local function
+PR-FS.LEAK       | n/a  | challenges are public by design
+
+PR-FRI.OMIT      | n/a  | a missing part of the proof is MALF
+PR-FRI.DUP       | n/a  | local function
+PR-FRI.ORDER     | test | openings presented in another order are rejected
+PR-FRI.FORGE     | test | a prover far from the code, or a tampered proof, is rejected
+PR-FRI.EQUIV     | n/a  | the proof travels inside the public Deal: see BC-SEND.EQUIV
+PR-FRI.SPOOF     | n/a  | local function
+PR-FRI.REPLAY    | test | a proof made for another session, Dealer or commitment is rejected
+PR-FRI.MALF      | test | a proof with missing or extra layers, fibres or paths is rejected, without panicking
+PR-FRI.FLOOD     | n/a  | sizes are fixed by the parameters (MALF)
+PR-FRI.LEAK      | test | the opened values of psi = phi + alpha*r reveal nothing about phi(0) to t parties
+
+PR-RS.OMIT       | n/a  | fewer points than needed is the normal "wait" case
+PR-RS.DUP        | test | the same point given twice does not count twice and does not panic
+PR-RS.ORDER      | test | wrong points arriving first never give a wrong polynomial
+PR-RS.FORGE      | test | up to the decoding radius of wrong points never gives a wrong polynomial
+PR-RS.EQUIV      | n/a  | local function
+PR-RS.SPOOF      | n/a  | local function
+PR-RS.REPLAY     | n/a  | local function
+PR-RS.MALF       | test | points outside the domain or more than n points are rejected without panicking
+PR-RS.FLOOD      | n/a  | at most n points (MALF)
+PR-RS.LEAK       | n/a  | local function
+
+# ------------------------------------------------------------------ channels
+CH-HS.OMIT       | test | a greeting that is never answered opens nothing and leaves no state behind
+CH-HS.DUP        | test | the same Hello twice does not open a second channel
+CH-HS.ORDER      | test | a Finish before its Answer, or an Answer without a Hello, is rejected
+CH-HS.FORGE      | test | any changed byte in the greeting is detected
+CH-HS.EQUIV      | n/a  | a greeting is between two parties only
+CH-HS.SPOOF      | test | nobody without the private key of A (or B) can greet as A (or answer as B)
+CH-HS.REPLAY     | test | a recorded Hello does not open a channel again
+CH-HS.MALF       | test | short, long or random bytes are rejected without panicking
+CH-HS.FLOOD      | future | the node keeps at most one pending greeting per peer (real network)
+CH-HS.LEAK       | test | every greeting gives new keys (an old key says nothing about the new ones)
+
+CH-MSG.OMIT      | test | a dropped message does not stop the next ones from opening
+CH-MSG.DUP       | test | a message delivered twice opens only once
+CH-MSG.ORDER     | test | messages that arrive out of order still open, once each
+CH-MSG.FORGE     | test | any changed bit of the ciphertext or header is detected
+CH-MSG.EQUIV     | n/a  | a channel has one receiver
+CH-MSG.SPOOF     | test | a message sealed for one direction does not open in the other
+CH-MSG.REPLAY    | test | a message from an earlier key (before a ratchet) or an earlier counter is rejected
+CH-MSG.MALF      | test | a truncated message or a short header is rejected without panicking
+CH-MSG.FLOOD     | test | forged messages do not grow the replay window or burn counters
+CH-MSG.LEAK      | test | the ciphertext hides the content (only its length shows)
+
+# ----------------------------------------------- reliable broadcast (Bracha)
+BC-SEND.OMIT     | test | if the content reaches too few parties nobody delivers; if enough, everybody does
+BC-SEND.DUP      | test | a second Send from the Dealer, even with other content, is ignored
+BC-SEND.ORDER    | test | a Send that arrives after the Echo and Ready messages is still delivered
+BC-SEND.FORGE    | n/a  | Bracha agrees on any content: checking it is AV-DEAL's job
+BC-SEND.EQUIV    | test | a Dealer sending different content to different parties: at most one is delivered, by all or none
+BC-SEND.SPOOF    | test | a Send from a party that is not the instance's Dealer is ignored
+BC-SEND.REPLAY   | test | a Send of another session or instance is not delivered here
+BC-SEND.MALF     | test | the wire codec rejects a Send of the wrong shape (lengths from n, t, mode)
+BC-SEND.FLOOD    | test | many Sends from a corrupt Dealer cost a bounded amount of memory
+BC-SEND.LEAK     | n/a  | the content is public
+
+BC-ECHO.OMIT     | test | t silent parties do not stop delivery
+BC-ECHO.DUP      | test | an Echo counts once per sender
+BC-ECHO.ORDER    | test | Echo messages before the Send are kept and counted later
+BC-ECHO.FORGE    | test | t Echo messages for a digest nobody sent change nothing
+BC-ECHO.EQUIV    | test | t parties echoing different digests to different parties do not break agreement
+BC-ECHO.SPOOF    | test | an Echo with a sender index out of range is ignored, without panicking
+BC-ECHO.REPLAY   | test | an Echo of another session or instance does not count here
+BC-ECHO.MALF     | test | the wire codec: a digest is exactly 32 bytes, nothing more or less
+BC-ECHO.FLOOD    | test | Echo messages for many different digests cost a bounded amount of memory
+BC-ECHO.LEAK     | n/a  | a digest of public content
+
+BC-READY.OMIT    | test | t silent parties do not stop delivery (amplification at t+1)
+BC-READY.DUP     | test | a Ready counts once per sender
+BC-READY.ORDER   | test | Ready messages before the Send or Echo messages are kept and counted later
+BC-READY.FORGE   | test | t Ready messages for a digest nobody sent change nothing
+BC-READY.EQUIV   | test | t parties sending Ready for different digests do not break agreement
+BC-READY.SPOOF   | test | a Ready with a sender index out of range is ignored, without panicking
+BC-READY.REPLAY  | test | a Ready of another session or instance does not count here
+BC-READY.MALF    | test | the wire codec: a digest is exactly 32 bytes, nothing more or less
+BC-READY.FLOOD   | test | Ready messages for many digests cost a bounded amount of memory
+BC-READY.LEAK    | n/a  | a digest of public content
+
+BC-REQ.OMIT      | n/a  | a Request is only an optimisation for the party that asks
+BC-REQ.DUP       | test | a repeated Request is answered a bounded number of times
+BC-REQ.ORDER     | test | a Request before delivery is answered once the content is there, or ignored
+BC-REQ.FORGE     | test | a Request for a digest nobody delivered gets no answer
+BC-REQ.EQUIV     | n/a  | a Request goes to one party
+BC-REQ.SPOOF     | test | a Request with a sender index out of range is ignored, without panicking
+BC-REQ.REPLAY    | test | a Request of another session or instance gets no answer here
+BC-REQ.MALF      | test | the wire codec: a digest is exactly 32 bytes, nothing more or less
+BC-REQ.FLOOD     | test | t parties asking again and again do not make an honest party send unbounded data
+BC-REQ.LEAK      | n/a  | the answer is public content
+
+BC-REPLY.OMIT    | test | a party that never answers does not stop the asker (it asks others)
+BC-REPLY.DUP     | test | the same Reply twice is used once
+BC-REPLY.ORDER   | test | a Reply that nobody asked for is ignored
+BC-REPLY.FORGE   | test | a Reply whose digest is not the delivered one is ignored
+BC-REPLY.EQUIV   | n/a  | the digest fixes the content
+BC-REPLY.SPOOF   | test | a Reply with a sender index out of range is ignored, without panicking
+BC-REPLY.REPLAY  | test | a Reply of another session or instance is ignored
+BC-REPLY.MALF    | test | the wire codec rejects a Reply of the wrong shape (lengths from n, t, mode)
+BC-REPLY.FLOOD   | test | unsolicited Replies cost nothing to keep
+BC-REPLY.LEAK    | n/a  | public content
+
+# ---------------------------------------------------------------------- AVSS
+AV-DEAL.OMIT     | test | a Dealer that sends nothing never finishes; the DKG goes on without it
+AV-DEAL.DUP      | test | a repeated Deal is ignored
+AV-DEAL.ORDER    | test | a Deal that arrives late (after Echo, Ready or the row) is handled
+AV-DEAL.FORGE    | test | commitments of degree > t, or a wrong proof, are rejected by everybody
+AV-DEAL.EQUIV    | n/a  | the public part goes through reliable broadcast: see BC-SEND.EQUIV
+AV-DEAL.SPOOF    | test | a Deal presented as another Dealer's is rejected
+AV-DEAL.REPLAY   | test | a Deal of another session or mode is rejected
+AV-DEAL.MALF     | test | commitments or psi of the wrong shape are rejected without panicking
+AV-DEAL.FLOOD    | n/a  | one Deal per instance (DUP) of a fixed size (MALF)
+AV-DEAL.LEAK     | test | t parties with all they see cannot compute the secret
+
+AV-ROW.OMIT      | test | a party without its row still gets its share from the others
+AV-ROW.DUP       | test | only the first row counts
+AV-ROW.ORDER     | test | a row before or after the public Deal works the same
+AV-ROW.FORGE     | test | a row that does not match the commitments is not trusted; the party still gets its share
+AV-ROW.EQUIV     | n/a  | each row has one receiver
+AV-ROW.SPOOF     | test | a row that does not come from the instance's Dealer is ignored
+AV-ROW.REPLAY    | test | the row of another party is not accepted as one's own
+AV-ROW.MALF      | test | a row of the wrong length is rejected without panicking
+AV-ROW.FLOOD     | n/a  | one row per instance (DUP)
+AV-ROW.LEAK      | test | t rows reveal nothing about the secret
+
+AV-ECHO.OMIT     | test | t parties that send no Echo do not stop anybody
+AV-ECHO.DUP      | test | an Echo counts once per sender
+AV-ECHO.ORDER    | test | Echo messages before the Deal are kept and checked when it arrives
+AV-ECHO.FORGE    | test | an Echo whose values do not match the commitments is rejected and does not count
+AV-ECHO.EQUIV    | test | t parties sending different Echo messages to different parties do not break agreement
+AV-ECHO.SPOOF    | test | an Echo cannot be passed off as another party's; out-of-range senders are ignored
+AV-ECHO.REPLAY   | test | an opening of another position or instance is rejected
+AV-ECHO.MALF     | test | an Echo of the wrong format for the mode is rejected without panicking
+AV-ECHO.FLOOD    | test | the Echo buffer before the Deal is bounded (one per sender)
+AV-ECHO.LEAK     | test | the Echo values a corrupt party receives do not reveal the secret
+
+AV-READY.OMIT    | test | t parties without Ready do not stop the others (amplification)
+AV-READY.DUP     | test | a Ready counts once per sender
+AV-READY.ORDER   | test | a premature Ready changes nothing
+AV-READY.FORGE   | n/a  | a Ready carries no content besides its instance
+AV-READY.EQUIV   | n/a  | a Ready carries no content
+AV-READY.SPOOF   | test | a Ready with a sender index out of range is ignored, without panicking
+AV-READY.REPLAY  | test | a Ready moved to another instance or session does not open: both are in the sealed header
+AV-READY.MALF    | test | the wire codec: a Ready is one byte, anything after it is rejected
+AV-READY.FLOOD   | n/a  | one Ready per sender (DUP)
+AV-READY.LEAK    | n/a  | a Ready carries no secret
+
+# ------------------------------------------------- agreement (UAC consensus)
+AG-PROPOSE.OMIT  | test | a silent leader costs one view
+AG-PROPOSE.DUP   | test | a second Propose of the same leader in the same view is ignored
+AG-PROPOSE.ORDER | test | a Propose for a view not yet reached is kept or dropped, never acted on early
+AG-PROPOSE.FORGE | test | an invalid value is never decided
+AG-PROPOSE.EQUIV | test | a leader proposing different values to different parties does not break agreement
+AG-PROPOSE.SPOOF | test | a Propose from a party that is not the view's leader is ignored
+AG-PROPOSE.REPLAY| test | a Propose of another view or session is not used in this one
+AG-PROPOSE.MALF  | test | a Dealer set with duplicates, wrong order, wrong size or indices >= n is invalid
+AG-PROPOSE.FLOOD | test | Proposes for many future views cost a bounded amount of memory
+AG-PROPOSE.LEAK  | n/a  | the Dealer set is public
+
+AG-VOTE.OMIT     | test | t silent parties do not stop the decision
+AG-VOTE.DUP      | test | a Vote counts once per sender and view
+AG-VOTE.ORDER    | test | a Vote for a later view is not counted in the current one
+AG-VOTE.FORGE    | test | Votes for an invalid value never lead to deciding it
+AG-VOTE.EQUIV    | test | t parties voting differently to different parties do not break agreement
+AG-VOTE.SPOOF    | test | a Vote with a sender index out of range is ignored, without panicking
+AG-VOTE.REPLAY   | test | a Vote of another view or session does not count here
+AG-VOTE.MALF     | n/a  | a malformed Dealer set is one more invalid value (FORGE); its bytes are WIRE.MALF
+AG-VOTE.FLOOD    | test | Votes for many views or values cost a bounded amount of memory
+AG-VOTE.LEAK     | n/a  | public
+
+AG-CAND.OMIT     | test | t silent parties do not stop the decision
+AG-CAND.DUP      | test | a Cand counts once per sender and view
+AG-CAND.ORDER    | test | a Cand for a later view is not counted in the current one
+AG-CAND.FORGE    | test | Cand messages for an invalid value never lead to deciding it
+AG-CAND.EQUIV    | test | t parties sending different Cand messages do not break agreement
+AG-CAND.SPOOF    | test | a Cand with a sender index out of range is ignored, without panicking
+AG-CAND.REPLAY   | test | a Cand of another view or session does not count here
+AG-CAND.MALF     | n/a  | a malformed Dealer set is one more invalid value (FORGE); its bytes are WIRE.MALF
+AG-CAND.FLOOD    | test | Cand messages for many views or values cost a bounded amount of memory
+AG-CAND.LEAK     | n/a  | public
+
+AG-ADOPT.OMIT    | test | t silent parties do not stop the decision (amplification at f+1)
+AG-ADOPT.DUP     | test | an Adopt counts once per sender and view
+AG-ADOPT.ORDER   | test | an Adopt for a later view is not counted in the current one
+AG-ADOPT.FORGE   | test | Adopt messages for an invalid value never lead to deciding it
+AG-ADOPT.EQUIV   | test | t parties sending different Adopt messages do not break agreement
+AG-ADOPT.SPOOF   | test | an Adopt with a sender index out of range is ignored, without panicking
+AG-ADOPT.REPLAY  | test | an Adopt of another view or session does not count here
+AG-ADOPT.MALF    | n/a  | a malformed Dealer set is one more invalid value (FORGE); its bytes are WIRE.MALF
+AG-ADOPT.FLOOD   | test | Adopt messages for many views or values cost a bounded amount of memory
+AG-ADOPT.LEAK    | n/a  | public
+
+AG-COMMIT.OMIT   | test | t silent parties do not stop the decision
+AG-COMMIT.DUP    | test | a Commit counts once per sender and view
+AG-COMMIT.ORDER  | test | a Commit for a later view is not counted in the current one
+AG-COMMIT.FORGE  | test | Commit messages for an invalid value never lead to deciding it
+AG-COMMIT.EQUIV  | test | t parties sending different Commit messages do not break agreement
+AG-COMMIT.SPOOF  | test | a Commit with a sender index out of range is ignored, without panicking
+AG-COMMIT.REPLAY | test | a Commit of another view or session does not count here
+AG-COMMIT.MALF   | n/a  | a malformed Dealer set is one more invalid value (FORGE); its bytes are WIRE.MALF
+AG-COMMIT.FLOOD  | test | Commit messages for many views or values cost a bounded amount of memory
+AG-COMMIT.LEAK   | n/a  | public
+
+AG-ACTIVE.OMIT   | test | a lost Active is sent again every rho; a party cut off until GST still jumps to the others' view
+AG-ACTIVE.DUP    | test | an Active counts once per sender
+AG-ACTIVE.ORDER  | test | an older Active does not lower a view; Active received before the start is used at the start
+AG-ACTIVE.FORGE  | test | t parties announcing far views do not move a window (the jump needs f+1)
+AG-ACTIVE.EQUIV  | test | random Active views to random parties keep safety, liveness and the two-instance window
+AG-ACTIVE.SPOOF  | test | an Active with a sender index out of range is ignored
+AG-ACTIVE.REPLAY | test | an Active from another session does not open: the session is in the sealed header
+AG-ACTIVE.MALF   | test | a view above the cap (2^32 - 1 since change 20) is ignored, without panicking
+AG-ACTIVE.FLOOD  | test | one view per sender is kept, whatever is sent
+AG-ACTIVE.LEAK   | n/a  | public
+
+AG-DECIDED.OMIT  | n/a  | only honest parties' Decided messages matter: t silent ones are AG-*.OMIT
+AG-DECIDED.DUP   | test | a Decided counts once per sender
+AG-DECIDED.ORDER | test | Decided messages before anything else are counted correctly
+AG-DECIDED.FORGE | test | t Decided messages for a value nobody decided change nothing
+AG-DECIDED.EQUIV | test | t parties announcing different decisions do not break agreement
+AG-DECIDED.SPOOF | test | a Decided with a sender index out of range is ignored, without panicking
+AG-DECIDED.REPLAY| test | a Decided from another session does not open: the session is in the sealed header
+AG-DECIDED.MALF  | n/a  | a malformed Dealer set is one more invalid value (FORGE); its bytes are WIRE.MALF
+AG-DECIDED.FLOOD | test | only the first Decided of each sender is kept
+AG-DECIDED.LEAK  | n/a  | public
+
+# ------------------------------------------------- the network as adversary
+NET-SCHED.OMIT   | test | a partition until GST delays the decision but does not break anything
+NET-SCHED.DUP    | test | a message delivered twice by the network changes nothing (above the channel too)
+NET-SCHED.ORDER  | test | any delivery order and any delay before GST keep every property
+NET-SCHED.FORGE  | n/a  | the channels authenticate every message: see CH-MSG.FORGE
+NET-SCHED.EQUIV  | n/a  | the network cannot create messages
+NET-SCHED.SPOOF  | n/a  | see CH-MSG.SPOOF
+NET-SCHED.REPLAY | n/a  | see CH-MSG.REPLAY
+NET-SCHED.MALF   | n/a  | see CH-MSG.MALF
+NET-SCHED.FLOOD  | n/a  | the network only delivers what parties send
+NET-SCHED.LEAK   | future | message sizes and timing (traffic analysis): later, with the real network
+
+NET-LINK.OMIT    | test | all frames of a party dropped: it is a crashed party for the others, and the DKG ends
+NET-LINK.DUP     | test | a frame delivered twice opens once (its counter is used)
+NET-LINK.ORDER   | n/a  | see NET-SCHED.ORDER: the counters accept any order
+NET-LINK.FORGE   | test | a changed bit of the ciphertext, the counter or the instance: the frame does not open
+NET-LINK.EQUIV   | n/a  | the network has no keys: it cannot seal two contents
+NET-LINK.SPOOF   | test | a frame sent to another receiver, or claiming another sender, does not open
+NET-LINK.REPLAY  | test | a frame moved to another instance, or kept for another session, does not open
+NET-LINK.MALF    | test | unsealed bytes from another party, or a cut ciphertext, do not open
+NET-LINK.FLOOD   | test | junk frames cost one tag check each and leave no state behind
+NET-LINK.LEAK    | n/a  | content: see CH-MSG.LEAK (Ascon); sizes and timing: see NET-SCHED.LEAK
+
+# ----------------------------------------------------------------------- DKG
+DKG-Q.OMIT       | test | if the leader proposes nothing, another view decides
+DKG-Q.DUP        | n/a  | Q is the output of the consensus: see AG-*.DUP
+DKG-Q.ORDER      | test | Dealers that finish after the decision are not needed
+DKG-Q.FORGE      | test | a Dealer that did not finish for some honest party never enters the decided Q
+DKG-Q.EQUIV      | test | all honest parties use the same Q
+DKG-Q.SPOOF      | n/a  | see AG-PROPOSE.SPOOF
+DKG-Q.REPLAY     | test | consensus frames kept from another DKG do not open: the session is in the sealed header
+DKG-Q.MALF       | test | the validity check rejects malformed sets before anything else
+DKG-Q.FLOOD      | n/a  | see AG-*.FLOOD
+DKG-Q.LEAK       | n/a  | Q is public
+
+DKG-KEY.OMIT     | n/a  | the key is computed locally from Q
+DKG-KEY.DUP      | n/a  | computed locally
+DKG-KEY.ORDER    | test | an honest party finishes the AVSS of Q's Dealers in any order and gets the same share
+DKG-KEY.FORGE    | test | corrupt Dealers in Q cannot make honest shares inconsistent
+DKG-KEY.EQUIV    | test | the shares of all honest parties lie on one polynomial of degree t
+DKG-KEY.SPOOF    | n/a  | computed locally
+DKG-KEY.REPLAY   | n/a  | computed locally
+DKG-KEY.MALF     | n/a  | computed locally
+DKG-KEY.FLOOD    | n/a  | computed locally
+DKG-KEY.LEAK     | test | shares and private rows are never printed (Debug) and are wiped from memory when dropped
+
+# ------------------------------------------------------- wire codec (change 20)
+WIRE.OMIT       | n/a  | the layer above decides what a missing message means
+WIRE.DUP        | n/a  | see CH-MSG.DUP
+WIRE.ORDER      | n/a  | see CH-MSG.ORDER
+WIRE.FORGE      | n/a  | content checks belong to each protocol layer
+WIRE.EQUIV      | n/a  | see the layer above
+WIRE.SPOOF      | n/a  | the sender comes from the channel, not from the bytes
+WIRE.REPLAY     | n/a  | see CH-MSG.REPLAY and the session ids of each layer
+WIRE.MALF       | test | truncated, extended, unknown types, values >= p, bad padding, unordered FRI openings: rejected; whatever decodes has exactly one encoding
+WIRE.FLOOD      | test | lengths come from (n, t, mode); FRI counts are capped by the queries and checked before reading; bytes are checked before allocating
+WIRE.LEAK        | n/a  | the codec only frames what the channel already encrypts
