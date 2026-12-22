@@ -12,14 +12,15 @@
 //! - the counter never repeats: a repeated counter is a replayed message.
 //!
 //! The network may reorder messages, so the receiver accepts any counter it
-//! has not seen yet (it keeps the gaps, not every counter).
+//! has not seen yet (it keeps the gaps, not every counter, and a bounded
+//! number of them).
 //!
 //! 128-bit keys give the same security level as HQC-128 (NIST category 1),
 //! so the cipher is not the weak link. After each DKG both sides can call
 //! [`SecureChannel::ratchet`]: new key = hash of the old one, and the old one
 //! is erased, so a party captured later does not reveal earlier traffic.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use ascon_aead::aead::{Aead, KeyInit, Payload};
 use ascon_aead::{AsconAead128, AsconAead128Key, AsconAead128Nonce};
@@ -45,22 +46,42 @@ impl SealedMessage {
     }
 }
 
-/// Counters already accepted: everything below `floor`, plus `above`.
+/// Most separate runs of accepted counters that are remembered.
+const MAX_RUNS: usize = 1024;
+
+/// Counters already accepted, as runs `first..=last` (change 25). A run
+/// takes the same however long it is: only gaps cost memory. An honest peer
+/// leaves one per cut of its link; a corrupt one can leave as many as it
+/// likes, so beyond [`MAX_RUNS`] the oldest gap is closed: what was missing
+/// there is refused as if it had been seen, and a copy is never accepted.
 #[derive(Clone, Debug, Default)]
 struct ReplayFilter {
-    floor: u64,
-    above: BTreeSet<u64>,
+    runs: BTreeMap<u64, u64>,
 }
 
 impl ReplayFilter {
     fn seen(&self, c: u64) -> bool {
-        c < self.floor || self.above.contains(&c)
+        self.runs.range(..=c).next_back().is_some_and(|(_, &last)| c <= last)
     }
 
+    /// `c` was not seen before.
     fn insert(&mut self, c: u64) {
-        self.above.insert(c);
-        while self.above.remove(&self.floor) {
-            self.floor += 1;
+        let (mut first, mut last) = (c, c);
+        if let Some((&f, &l)) = self.runs.range(..c).next_back()
+            && l + 1 == c
+        {
+            first = f;
+        }
+        if let Some(next) = c.checked_add(1)
+            && let Some(l) = self.runs.remove(&next)
+        {
+            last = l;
+        }
+        self.runs.insert(first, last);
+        if self.runs.len() > MAX_RUNS {
+            let (oldest, _) = self.runs.pop_first().expect("more than one run");
+            let (_, last) = self.runs.pop_first().expect("more than one run");
+            self.runs.insert(oldest, last);
         }
     }
 }
@@ -136,8 +157,37 @@ impl SecureChannel {
         self.epoch += 1;
     }
 
-    /// How many times the keys were ratcheted.
+    /// Ratchets until the channel is at `epoch` (change 25): a party that
+    /// missed some DKGs catches up with the others, who counted them. A
+    /// channel already past `epoch` stays as it is: there is no way back.
+    pub fn ratchet_to(&mut self, epoch: u64) {
+        while self.epoch < epoch {
+            self.ratchet();
+        }
+    }
+
+    /// Separate runs of counters the replay filter remembers (at most 1024).
+    pub fn remembered_runs(&self) -> usize {
+        self.received.runs.len()
+    }
+
+    /// The epoch the keys are at: how many times they were ratcheted, plus
+    /// the one they started at.
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// A new channel that starts at `epoch` (on a real network, the number
+    /// of the DKG in which the pair greeted).
+    pub(crate) fn starting_at(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
+    }
+
+    /// Reads a message this end sealed itself, to seal it again with
+    /// another channel when this one is replaced (change 25).
+    pub(crate) fn reopen(&self, header: &[u8], msg: &SealedMessage) -> Option<Vec<u8>> {
+        let cipher = AsconAead128::new(&AsconAead128Key::from(self.send_key));
+        cipher.decrypt(&nonce(msg.counter), Payload { msg: &msg.ciphertext, aad: header }).ok()
     }
 }

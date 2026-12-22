@@ -77,7 +77,7 @@ fn greet<R: RngCore + CryptoRng>(
 ) -> Result<(SecureChannel, SecureChannel), ChannelError> {
     let (init, hello) = Initiator::start(&ids[i], i, j, &ids[j].public_key(), rng);
     let (resp, answer) = Responder::answer(&ids[j], j, i, &ids[i].public_key(), &hello, rng);
-    let (end_i, finish) = init.finish(&answer)?;
+    let (end_i, finish) = init.finish(&ids[i], &answer)?;
     let end_j = resp.finish(&finish)?;
     Ok((end_i, end_j))
 }

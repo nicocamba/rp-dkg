@@ -115,3 +115,36 @@ fn forged_messages_leave_no_trace() {
         assert_eq!(b.open(b"h", &sealed).unwrap(), vec![k]);
     }
 }
+
+/// Covers: CH-MSG.FLOOD, CH-MSG.REPLAY.
+#[test]
+fn a_corrupt_peer_that_skips_counters_does_not_grow_the_replay_filter() {
+    let (mut a, mut b) = channel_pair();
+    // The corrupt end uses one counter in two: every message leaves a gap.
+    let msgs: Vec<_> = (0..6000).map(|_| a.seal(b"h", b"m")).collect();
+    for m in msgs.iter().step_by(2) {
+        assert!(b.open(b"h", m).is_ok());
+        assert!(b.remembered_runs() <= 1024);
+    }
+    // No copy is ever accepted. Of the gaps, the oldest are closed and the
+    // recent ones still wait for their message.
+    assert!(msgs.iter().step_by(2).all(|m| b.open(b"h", m) == Err(ChannelError::Replayed)));
+    assert_eq!(b.open(b"h", &msgs[1]), Err(ChannelError::Replayed));
+    assert!(b.open(b"h", &msgs[5997]).is_ok());
+}
+
+/// Covers: CH-MSG.OMIT.
+#[test]
+fn a_long_gap_costs_one_entry_and_can_still_be_filled() {
+    let (mut a, mut b) = channel_pair();
+    let msgs: Vec<_> = (0..3000).map(|_| a.seal(b"h", b"m")).collect();
+    // The link is cut between messages 1000 and 2000, which come at the end.
+    for m in msgs[..1000].iter().chain(&msgs[2000..]) {
+        assert!(b.open(b"h", m).is_ok());
+    }
+    assert_eq!(b.remembered_runs(), 2);
+    // They come in reverse order, and close the gap.
+    assert!(msgs[1000..2000].iter().rev().all(|m| b.open(b"h", m).is_ok()));
+    assert_eq!(b.remembered_runs(), 1);
+    assert!(msgs.iter().all(|m| b.open(b"h", m) == Err(ChannelError::Replayed)));
+}

@@ -133,6 +133,14 @@ Partial synchrony (Dwork–Lynch–Stockmeyer): before an unknown time *GST*
 the network may delay messages arbitrarily; after it, every message arrives
 within `Δ`. Safety holds always; only termination waits for GST.
 
+On a real network anyone who can reach a node may open connections and
+claim to be any party. Who is who is decided only by cryptography (a
+completed HQC greeting, or a message that opens with the pair's channel); a
+connection gets no protocol message until it proves it, and what a stranger
+can make a node spend (memory, HQC work, connections) is bounded: at most
+one packet per connection waits to be processed, however fast it is sent.
+The worst it can do is delay, like a slow network.
+
 ### Private, authenticated channels
 
 Every pair of parties talks over a channel built only from post-quantum,
@@ -145,7 +153,11 @@ standardised primitives:
   devices) with counter nonces, a replay filter and a key ratchet.
 - **Renewal:** every pair greets once at deployment, all keys ratchet after
   each DKG, and every pair greets again every `K` DKGs (`K = 10` by default)
-  or when a party reboots.
+  or when a party reboots. A party that missed some DKGs ratchets as many
+  times as it takes to catch up.
+- **Check before use:** in every DKG both ends of a channel first exchange a
+  25-byte `Ping`. If a peer has restarted and lost its keys, the pair greets
+  again, and its messages wait unsealed until then.
 
 Every message has a strict, hand-written byte encoding: lengths follow from
 `(n, t, mode)`, field elements must be canonical, each message has exactly
@@ -161,11 +173,26 @@ Requires Rust ≥ 1.85 (edition 2024).
 ```sh
 git clone https://github.com/nicocamba/rp-dkg.git
 cd rp-dkg
-cargo test --release                       # the 249 tests
+cargo test --release                       # the 296 tests
 cargo run --release --bin dkg_demo         # a full DKG, n = 16, t = 3
 cargo run --release --bin avss_demo        # one AVSS instance
 DKG_VERBOSE=1 cargo run --release --bin dkg_demo   # narrate what happens underneath
 ```
+
+On a real network (TCP, here on one machine):
+
+```sh
+cargo run --release --bin dkg_node -- cluster                          # 16 processes, one DKG
+cargo run --release --bin dkg_node -- cluster --dkgs 3 --renew-every 2 # 3 DKGs, greeting every 2
+```
+
+`cluster` writes a test deployment to `target/cluster` (addresses and public
+keys of all nodes, and each node's private seed), starts 16 `dkg_node run`
+processes and checks that they agree on `Q` and that their shares lie on one
+polynomial of degree `t`. Each node can also be started alone with
+`dkg_node run --dir DIR --id I`, for example on different machines with
+`keygen --host`. A node that restarts joins again at DKG `k` with
+`--first-dkg k`.
 
 The demos never print shares or secrets, only who received a share. With
 `DKG_VERBOSE=1` the runs narrate every phase (still without secret values).
@@ -201,31 +228,31 @@ println!("agreed dealers: {:?}", out.agreed_dealers); // shares are never printe
 
 ## How it is tested
 
-**249 tests**, in three binaries plus unit tests:
+**296 tests**, in three binaries plus unit tests:
 
 | Folder | Question | Tests |
 |---|---|---|
-| `tests/correctness/` | Does it work when everybody is honest? | 53 |
-| `tests/security/` | What if someone cheats? One file per message type an attacker controls. | 167 |
+| `tests/correctness/` | Does it work when everybody is honest? (including 16 nodes over real TCP, one of them restarting between DKGs) | 61 |
+| `tests/security/` | What if someone cheats? One file per message type an attacker controls. | 205 |
 | `tests/regression/` | Do past attacks stay fixed, and does Rust still match the C++ reference byte for byte? | 9 |
-| `src/` | Unit tests of internals | 20 |
+| `src/` | Unit tests of internals | 21 |
 
 ### The attack matrix
 
 To know what has *not* been tested, attacks are organised as a matrix:
-**27 entry points** (every message type a corrupt party can send, the
-network, the decided set `Q`, the final key) × **10 manipulations**:
+**30 entry points** (every message type a corrupt party can send, the
+network, the packets and TCP connections of a real node, the decided set
+`Q`, the final key) × **10 manipulations**:
 
 `OMIT` · `DUP` · `ORDER` · `FORGE` · `EQUIV` · `SPOOF` · `REPLAY` · `MALF` · `FLOOD` · `LEAK`
 
-Each of the 270 cells in [`tests/security/matrix.txt`](tests/security/matrix.txt)
+Each of the 300 cells in [`tests/security/matrix.txt`](tests/security/matrix.txt)
 states what must happen, or why it does not apply. Every security test
 names the cells it covers with a `/// Covers:` line, and a test checks that
 the tags and the matrix agree.
 
-**Today all 184 cells that need a test are covered.** 84 do not apply (for
-example, local computations cannot be spoofed), and 2 wait for a real
-network (handshake flooding, traffic analysis).
+**Today all 205 cells that need a test are covered.** The other 95 do not
+apply (for example, local computations cannot be spoofed).
 
 Some examples of what the tests check:
 
@@ -238,6 +265,17 @@ Some examples of what the tests check:
 - frames that are dropped, duplicated, bit-flipped, redirected, spoofed or
   kept from an earlier session; random bytes (never a panic, one canonical
   encoding);
+- **real network:** forged, replayed or reordered greetings; a stranger
+  greeting as another party; floods of greetings (one HQC answer per peer
+  per interval); connections that claim a party and never prove it, bad
+  preambles, frame lengths of 4 GiB, too many connections; a connection cut
+  in the middle of the DKG (through a proxy) that is resumed; senders that
+  never stop (the DKG ends and the memory stays bounded); a party that
+  restarts, or misses some DKGs, and gets its share in the next one; keys
+  stolen after a DKG, which do not open what was recorded in it;
+- **traffic analysis:** message sizes depend on the message type only,
+  never on a secret (measured: the size tells an observer the type, which
+  is documented, not hidden);
 - **privacy:** two dealers with different secrets give `t` corrupt parties
   exactly the same rows, Echo values, `ψ` and FRI proof;
 - **secret hygiene:** no type holding a secret prints it (`Debug` shows
@@ -290,6 +328,12 @@ The consensus adds only `n²` short messages in the good case; with 3 silent
 leaders it sends about 9 times more messages until an honest leader is
 reached.
 
+Over **real TCP** on one machine (16 nodes in 16 processes): every node has
+its share after ≈ 0.25 s (threads) to ≈ 0.7 s (processes), with ≈ 4.5 MB
+sent in total, of which ≈ 1.9 MB are the 120 greetings. A DKG that reuses
+the channels of the previous one takes about a third of the time and half
+the bytes.
+
 These timings come from a PC. They have not yet been measured on embedded
 hardware.
 
@@ -319,14 +363,30 @@ src/
     avss/getshare.rs   verification, Echo, Ready, share reconstruction
     agreement/         UAC: adopt-commit and the view-based consensus
     dkg.rs             input, validity of Q, global share
+    node.rs            one party: all of the above, messages in, messages out
   wire/                layer 6: strict byte encoding and sealed header
-  simulator/           the network: schedulers, adversaries, virtual time, sealed links
+  net/                 layer 8: one party on a real network
+    packet.rs          Hello, Answer, Finish, Sealed, Ping: strict, bounded
+    party.rs           node + its own channels: greetings, sealing, resend (sans-IO)
+    tcp.rs             TCP transport with std threads: framing, who dials, when a connection is trusted
+  simulator/           the network that moves n nodes: schedulers, adversaries, virtual time, sealed links
   runs/                complete runs with fault plans (what the demos and tests use)
-  bin/                 avss_demo, dkg_demo
+  bin/                 avss_demo, dkg_demo, dkg_node (one node on TCP; keygen, run, cluster)
 tests/                 correctness/, security/ (+ matrix.txt), regression/, common/
 examples/              benchmark, sealed_cost, consensus_cost, coverage
 tools/cpp_exporter/    test-vector generator against the C++ reference
 ```
+
+Each party is a `Node`: it receives a message or a timer and answers with
+what to send and which timers to set. It knows nothing about the network
+(a "sans-IO" design), so the same node runs in the simulator or behind a
+real transport. On a real network a `Party` wraps it with its own end of
+every channel: bytes in, bytes out, still without sockets, so every attack
+on it is tested in memory. The TCP transport only moves bytes: one thread
+owns the party; each connection has a reader and a writer with a bounded
+queue, so a peer that does not read is cut off instead of growing memory,
+and the reader takes the next packet only when the last one has been
+handled, so a peer that sends too fast is stopped by TCP itself.
 
 The simulator runs everything in one thread: concurrency is the delivery
 order chosen by a scheduler (`Fifo`, seeded `Random`, `Reverse`, `Slow`,
@@ -351,14 +411,37 @@ choosing. The main ones:
 | Symmetric encryption | Ascon-AEAD128 | AES-GCM: needs hardware support to be fast and constant-time |
 | Wire format | hand-written, strict | serde + postcard: lengths inside the bytes, several encodings per message |
 | Key renewal | greet, ratchet each DKG, greet every K DKGs | greet every DKG (+86 % traffic) or only once (no healing after a key theft) |
+| Transport for the demo | TCP with standard-library threads | `tokio`: scales to thousands of connections, not needed for `n = 16`, too heavy for a microcontroller |
+| When a connection is trusted | after its first authentic packet (a 25-byte `Ping` on reconnection) | its claimed index: anyone could divert a party's messages; a full HQC greeting per connection: repeats the HQC work at every cut |
+| A peer that restarted | a `Ping` on every channel at the start of each DKG; greet again if it does not answer | an unauthenticated "I lost my keys" notice: anyone could force HQC work with it |
+| Packets waiting to be processed | one per connection, with TCP backpressure | one bounded queue for all: a flooder fills it and honest messages stay out |
+| Traffic analysis | measured and documented | padding everything to the largest message: about 10× the bytes |
 | Secret hygiene | per type, with `zeroize` | a `Secret<T>` wrapper everywhere: enforced by the compiler, but much more invasive |
 
 ## Limitations and next steps
 
-- **Simulated network.** All parties run in one process. The bytes and
-  frames are the ones that would travel, but sockets, process boundaries
-  and real delays are still to come; the HQC greetings do not yet go
-  through the simulated network.
+- **Real network, first version.** The DKG runs over TCP between separate
+  processes, with reconnection and channels kept across DKGs, but it has
+  only been run on one machine, with millisecond timers. Next: slow links
+  with frequent cuts (timers from milliseconds to hours), mission profiles
+  (swarm, geostationary relay, ground stations), several machines.
+- **A restart in the middle of a DKG** loses that DKG (the party counts among
+  the `t` faulty ones); it is back in the next one.
+- **Fixed retransmission period.** While undecided, the consensus repeats its
+  messages at a fixed rate, which adds load to a network that is already
+  slow. To be revisited with the slow links.
+- **Delays from the network side.** A stranger can make a node answer one
+  forged greeting per peer per interval, which delays the true greeting
+  until it is retried; someone on the path can drop or relay packets. None
+  of this can change the key or reveal anything.
+- **Traffic analysis.** Message sizes reveal the message type (and so the
+  progress of the protocol); they are not padded.
+- **Network assumption.** The network of the mission (direct links, relays
+  between satellites, ground stations) must eventually deliver messages
+  between honest parties; how it routes them is outside the DKG, and relays
+  are not DKG parties. The DKG never trusts the network with secrecy or
+  integrity: channels are end-to-end, and a failing network can stall the
+  DKG but not make it output a wrong key.
 - **Not constant-time.** Neither this code nor its dependencies have been
   checked against timing or power side channels.
 - **Best-effort wiping.** Stored secrets are wiped on drop, but temporary

@@ -147,17 +147,18 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The initiator, between `Hello` and the `Answer`.
-pub struct Initiator<'a> {
+/// The initiator, between `Hello` and the `Answer`. It does not keep a
+/// reference to its long-term identity (so a party can store it next to
+/// the identity, change 24): `finish` takes the identity again.
+pub struct Initiator {
     pair: Pair,
-    me: &'a Identity,
     ephemeral: Identity,
     hello: Hello,
     k1: SharedSecret,
 }
 
 // Never print secrets.
-impl std::fmt::Debug for Initiator<'_> {
+impl std::fmt::Debug for Initiator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Initiator")
             .field("initiator", &self.pair.initiator)
@@ -172,11 +173,17 @@ impl std::fmt::Debug for Responder {
     }
 }
 
-impl<'a> Initiator<'a> {
+impl Drop for Initiator {
+    fn drop(&mut self) {
+        self.k1.fill(0);
+    }
+}
+
+impl Initiator {
     /// `me`: my long-term pair (index `my_index`); `peer_key`: the long-term
     /// public key of the responder.
     pub fn start<R: RngCore + CryptoRng>(
-        me: &'a Identity,
+        me: &Identity,
         my_index: usize,
         peer_index: usize,
         peer_key: &PublicKey,
@@ -191,17 +198,21 @@ impl<'a> Initiator<'a> {
             initiator_key: me.public_key(),
             responder_key: peer_key.clone(),
         };
-        (Initiator { pair, me, ephemeral, hello: hello.clone(), k1 }, hello)
+        (Initiator { pair, ephemeral, hello: hello.clone(), k1 }, hello)
     }
 
-    /// Checks the responder's proof and opens the channel. The ephemeral
-    /// key is dropped (and erased) here.
-    pub fn finish(mut self, answer: &Answer) -> Result<(SecureChannel, Finish), ChannelError> {
-        let k2 = self.me.decapsulate(&answer.c2);
-        let k3 = self.ephemeral.decapsulate(&answer.c3);
+    /// Checks the responder's proof and opens the channel. `me` is the
+    /// identity given to `start`. A wrong `Answer` leaves the initiator as
+    /// it was (change 24): on a real network anyone can send one, and it
+    /// must not abort the greeting. The ephemeral key and k1 are erased
+    /// when the initiator is dropped.
+    pub fn finish(&self, me: &Identity, answer: &Answer) -> Result<(SecureChannel, Finish), ChannelError> {
+        let mut k2 = me.decapsulate(&answer.c2);
+        let mut k3 = self.ephemeral.decapsulate(&answer.c3);
         let h = self.pair.transcript(&self.hello, &answer.c2, &answer.c3);
         let d = self.pair.derive(&h, &self.k1, &k2, &k3);
-        self.k1.fill(0);
+        k2.fill(0);
+        k3.fill(0);
         if !same(&d.confirm_responder, &answer.confirm) {
             return Err(ChannelError::BadConfirmation);
         }
@@ -239,6 +250,12 @@ impl Responder {
         let d = pair.derive(&h, &k1, &k2, &k3);
         let channel = SecureChannel::new(d.responder_to_initiator, d.initiator_to_responder);
         (Responder { channel, expected: d.confirm_initiator }, Answer { c2, c3, confirm: d.confirm_responder })
+    }
+
+    /// Whether `finish` comes from the initiator, without using up the
+    /// responder (change 24): a forged `Finish` must not abort the greeting.
+    pub fn confirms(&self, finish: &Finish) -> bool {
+        same(&self.expected, &finish.confirm)
     }
 
     /// Checks the initiator's proof: only then is the channel usable.

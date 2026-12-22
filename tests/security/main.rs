@@ -18,5 +18,6 @@ mod avss;
 mod broadcast;
 mod channel;
 mod dkg;
+mod net;
 mod primitives;
 mod wire;

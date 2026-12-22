@@ -44,8 +44,15 @@ impl Identity {
     pub fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
         let mut seed = [0u8; 32];
         rng.fill_bytes(&mut seed);
-        let (_, private) = hqc128::generate_key_deterministic(&seed);
+        let id = Identity::from_seed(&seed);
         seed.fill(0);
+        id
+    }
+
+    /// The key pair of a 32-byte seed (change 24): what a node keeps on
+    /// disk. The seed is as secret as the private key.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let (_, private) = hqc128::generate_key_deterministic(seed);
         Identity { private }
     }
 

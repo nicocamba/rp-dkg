@@ -7,8 +7,10 @@
 //! - [`avss`]: the AVSS of one Dealer (Deal and GetShare).
 //! - [`agreement`]: consensus on one value without signatures (UAC).
 //! - [`dkg`]: which Dealers count (Q), when Q is valid, and the global share.
+//! - [`node`]: one party, running all of the above (change 23).
 
 pub mod agreement;
 pub mod avss;
 pub mod broadcast;
 pub mod dkg;
+pub mod node;

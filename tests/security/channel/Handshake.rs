@@ -26,7 +26,7 @@ fn an_impostor_cannot_answer_for_b() {
     let (a, b, m) = (Identity::generate(rng), Identity::generate(rng), Identity::generate(rng));
     let (init, hello) = Initiator::start(&a, 0, 1, &b.public_key(), rng);
     let (_, answer) = Responder::answer(&m, 1, 0, &a.public_key(), &hello, rng);
-    assert_eq!(init.finish(&answer).unwrap_err(), ChannelError::BadConfirmation);
+    assert_eq!(init.finish(&a, &answer).unwrap_err(), ChannelError::BadConfirmation);
 }
 
 /// Covers: CH-HS.SPOOF, CH-HS.REPLAY.
@@ -39,12 +39,12 @@ fn an_impostor_cannot_greet_as_a() {
     let (init, hello) = Initiator::start(&m, 0, 1, &b.public_key(), rng);
     let (resp, answer) = Responder::answer(&b, 1, 0, &a.public_key(), &hello, rng);
     // M's own computation goes wrong too: c2 was not sealed for it.
-    assert_eq!(init.finish(&answer).unwrap_err(), ChannelError::BadConfirmation);
+    assert_eq!(init.finish(&m, &answer).unwrap_err(), ChannelError::BadConfirmation);
     // Nor does M get anywhere by forwarding a genuine confirmation of A from
     // another run (it is tied to that run's transcript), or a made-up one.
     let (real_init, real_hello) = Initiator::start(&a, 0, 1, &b.public_key(), rng);
     let (_, real_answer) = Responder::answer(&b, 1, 0, &a.public_key(), &real_hello, rng);
-    let (_, real_finish) = real_init.finish(&real_answer).expect("a genuine run works");
+    let (_, real_finish) = real_init.finish(&a, &real_answer).expect("a genuine run works");
     assert_eq!(resp.finish(&real_finish).unwrap_err(), ChannelError::BadConfirmation);
     let made_up = dkg_avss::channel::Finish { confirm: [0u8; 16] };
     let (resp, _) = Responder::answer(&b, 1, 0, &a.public_key(), &hello, rng);
@@ -75,7 +75,7 @@ fn tampered_greeting_is_detected() {
     let mut bytes = answer.c3.to_bytes();
     bytes[100] ^= 1;
     answer.c3 = Ciphertext::from_bytes(&bytes).unwrap();
-    assert_eq!(init.finish(&answer).unwrap_err(), ChannelError::BadConfirmation);
+    assert_eq!(init.finish(&a, &answer).unwrap_err(), ChannelError::BadConfirmation);
 }
 
 /// Covers: CH-HS.SPOOF.
@@ -87,7 +87,7 @@ fn wrong_indices_do_not_match() {
     let (a, b) = (Identity::generate(rng), Identity::generate(rng));
     let (init, hello) = Initiator::start(&a, 0, 1, &b.public_key(), rng);
     let (_, answer) = Responder::answer(&b, 1, 5, &a.public_key(), &hello, rng);
-    assert_eq!(init.finish(&answer).unwrap_err(), ChannelError::BadConfirmation);
+    assert_eq!(init.finish(&a, &answer).unwrap_err(), ChannelError::BadConfirmation);
 }
 
 /// Covers: CH-HS.MALF.
@@ -130,11 +130,13 @@ fn messages_of_another_greeting_do_not_fit() {
     let (resp1, _answer1) = Responder::answer(&b, 1, 0, &a.public_key(), &hello1, rng);
     let (resp2, answer2) = Responder::answer(&b, 1, 0, &a.public_key(), &hello2, rng);
     // Answers swapped between two simultaneous greetings: rejected.
-    assert!(matches!(init1.finish(&answer2), Err(ChannelError::BadConfirmation)));
-    let (_, finish2) = init2.finish(&answer2).unwrap();
+    assert!(matches!(init1.finish(&a, &answer2), Err(ChannelError::BadConfirmation)));
+    let (_, finish2) = init2.finish(&a, &answer2).unwrap();
     // A Finish of greeting 2 given to the responder of greeting 1: rejected.
     assert!(matches!(resp1.finish(&finish2), Err(ChannelError::BadConfirmation)));
     assert!(resp2.finish(&finish2).is_ok());
-    // (An Answer delivered twice cannot be used twice: `finish` consumes the
-    // initiator, so the type system forbids a second call.)
+    // Since change 24 `finish` does not consume the initiator (a forged
+    // Answer must not abort the greeting). An Answer delivered twice cannot
+    // open a second channel all the same: the party drops the initiator as
+    // soon as one Answer succeeds (`net::party`).
 }

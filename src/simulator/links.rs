@@ -15,7 +15,6 @@
 //! party and decides what arrives instead: the same frame, nothing, several
 //! copies, changed bytes, another receiver or another claimed sender.
 
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::channel::{Mesh, SealedMessage};
@@ -89,9 +88,7 @@ impl Links {
     /// The header session of the DKG whose AVSS use `session_id`: the first
     /// 16 bytes of its SHA-256 (the AVSS session id may have any length).
     pub(super) fn start_session(&mut self, session_id: &[u8]) {
-        let h: [u8; 32] =
-            Sha256::new().chain_update(b"dkg_avss wire session").chain_update(session_id).finalize().into();
-        self.session.copy_from_slice(&h[..SESSION_BYTES]);
+        self.session = crate::wire::header::session_of(session_id);
     }
 
     /// The network adversary that sees every frame.

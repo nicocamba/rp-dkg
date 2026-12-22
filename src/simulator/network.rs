@@ -189,6 +189,22 @@ impl Payload {
         })
     }
 
+    /// The same as [`Payload::to_body`], without copying (change 23).
+    pub fn into_body(self) -> Option<Body> {
+        Some(match self {
+            Payload::PublicDeal(b) => Body::PublicDeal(b),
+            Payload::PrivateRow(r) => Body::PrivateRow(r),
+            Payload::Echo(e) => Body::Echo(e),
+            Payload::Ready => Body::Ready,
+            Payload::BcEcho(h) => Body::BcEcho(h),
+            Payload::BcReady(h) => Body::BcReady(h),
+            Payload::BcRequest(h) => Body::BcRequest(h),
+            Payload::BcReply(b) => Body::BcReply(b),
+            Payload::Consensus(m) => Body::Consensus(m),
+            Payload::Agreement(_) | Payload::Timer(_) => return None,
+        })
+    }
+
     pub fn from_body(body: Body) -> Self {
         match body {
             Body::PublicDeal(b) => Payload::PublicDeal(b),

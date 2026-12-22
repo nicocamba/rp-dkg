@@ -12,6 +12,8 @@ mod agreement;
 mod avss;
 mod channel;
 mod dkg;
+mod net;
 mod network;
+mod node;
 mod primitives;
 mod wire;

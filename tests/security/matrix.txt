@@ -76,7 +76,7 @@ CH-HS.EQUIV      | n/a  | a greeting is between two parties only
 CH-HS.SPOOF      | test | nobody without the private key of A (or B) can greet as A (or answer as B)
 CH-HS.REPLAY     | test | a recorded Hello does not open a channel again
 CH-HS.MALF       | test | short, long or random bytes are rejected without panicking
-CH-HS.FLOOD      | future | the node keeps at most one pending greeting per peer (real network)
+CH-HS.FLOOD      | test | one Answer per peer per interval and at most two half-open greetings per peer (net::party)
 CH-HS.LEAK       | test | every greeting gives new keys (an old key says nothing about the new ones)
 
 CH-MSG.OMIT      | test | a dropped message does not stop the next ones from opening
@@ -87,7 +87,7 @@ CH-MSG.EQUIV     | n/a  | a channel has one receiver
 CH-MSG.SPOOF     | test | a message sealed for one direction does not open in the other
 CH-MSG.REPLAY    | test | a message from an earlier key (before a ratchet) or an earlier counter is rejected
 CH-MSG.MALF      | test | a truncated message or a short header is rejected without panicking
-CH-MSG.FLOOD     | test | forged messages do not grow the replay window or burn counters
+CH-MSG.FLOOD     | test | forged messages do not grow the replay filter or burn counters; a corrupt peer that skips counters fills at most 1024 runs
 CH-MSG.LEAK      | test | the ciphertext hides the content (only its length shows)
 
 # ----------------------------------------------- reliable broadcast (Bracha)
@@ -279,7 +279,7 @@ NET-SCHED.SPOOF  | n/a  | see CH-MSG.SPOOF
 NET-SCHED.REPLAY | n/a  | see CH-MSG.REPLAY
 NET-SCHED.MALF   | n/a  | see CH-MSG.MALF
 NET-SCHED.FLOOD  | n/a  | the network only delivers what parties send
-NET-SCHED.LEAK   | future | message sizes and timing (traffic analysis): later, with the real network
+NET-SCHED.LEAK   | test | sizes depend on the message type and public parameters only, never on secrets (measured, doc 05)
 
 NET-LINK.OMIT    | test | all frames of a party dropped: it is a crashed party for the others, and the DKG ends
 NET-LINK.DUP     | test | a frame delivered twice opens once (its counter is used)
@@ -291,6 +291,44 @@ NET-LINK.REPLAY  | test | a frame moved to another instance, or kept for another
 NET-LINK.MALF    | test | unsealed bytes from another party, or a cut ciphertext, do not open
 NET-LINK.FLOOD   | test | junk frames cost one tag check each and leave no state behind
 NET-LINK.LEAK    | n/a  | content: see CH-MSG.LEAK (Ascon); sizes and timing: see NET-SCHED.LEAK
+
+# ---------------------------------------- the real network (change 24, src/net)
+# Beyond the threat model above: anyone who can reach a node's TCP port can
+# open connections and send bytes, claiming any index. Safety must never
+# depend on the transport; the bounds below only keep memory and work finite.
+
+NET-PKT.OMIT     | n/a  | a missing packet is NET-PEER.OMIT
+NET-PKT.DUP      | n/a  | see NET-PEER.DUP
+NET-PKT.ORDER    | n/a  | see NET-PEER.ORDER
+NET-PKT.FORGE    | n/a  | the packet layer has no meaning to check: see NET-PEER.FORGE
+NET-PKT.EQUIV    | n/a  | between two parties only
+NET-PKT.SPOOF    | n/a  | the sender comes from the connection: see NET-CONN.SPOOF
+NET-PKT.REPLAY   | n/a  | see NET-PEER.REPLAY
+NET-PKT.MALF     | test | every type reads back; cut, extended, unknown types, instances >= n and random bytes are refused without panicking
+NET-PKT.FLOOD    | test | a length of 0 or above 1 MiB is refused before anything is allocated
+NET-PKT.LEAK     | n/a  | see NET-SCHED.LEAK
+
+NET-PEER.OMIT    | test | a greeting without answer sends the same Hello again (no HQC work); a peer that restarted is greeted again; after a long cut, or when a channel is replaced, what was lost is sent again
+NET-PEER.DUP     | test | the network copies every packet: one channel per pair, every copy refused, same key
+NET-PEER.ORDER   | test | nothing is sealed for a peer until it shows in this DKG that it has the channel; a party that missed DKGs ratchets up to this one; a network slower than the retry time still greets
+NET-PEER.FORGE   | test | a forged Answer or Finish is refused and the true one still completes the greeting
+NET-PEER.EQUIV   | n/a  | a greeting is between two parties only
+NET-PEER.SPOOF   | test | a stranger cannot greet as P_j; a Hello from a higher index or from oneself is refused; a channel is never replaced by an unfinished greeting
+NET-PEER.REPLAY  | test | a recorded Hello and Finish played again do not open a channel nor replace the one there; a Ping of an earlier DKG confirms nothing
+NET-PEER.MALF    | test | bytes that are no packet, and sealed bytes that are no message, are refused and counted; the DKG ends
+NET-PEER.FLOOD   | test | 100 Hellos give one Answer; at most two half-open greetings per peer; nothing is kept of what comes before the channel; one copy of each retransmission, of two views
+NET-PEER.LEAK    | test | the keys of a DKG are erased when it ends: those of the next one do not open what was recorded (sizes and timing: see NET-SCHED.LEAK)
+
+NET-CONN.OMIT    | test | a connection that sends no preamble, or proves nothing, is closed after its timeout
+NET-CONN.DUP     | test | at most two unproven connections per claimed party
+NET-CONN.ORDER   | test | a connection cut in the middle of the DKG is dialed again, proved with a Ping, everything is sent again and the DKG ends
+NET-CONN.FORGE   | test | a bad preamble, or a claim of a higher index, of oneself or out of range, is refused at once
+NET-CONN.EQUIV   | n/a  | a connection joins two parties only
+NET-CONN.SPOOF   | test | a connection claiming P_j gets no sealed message until it proves it is P_j; a claim from another IP than P_j's is refused
+NET-CONN.REPLAY  | test | a Ping played again proves nothing (its counter is used); a live relay is liveness only (doc 05)
+NET-CONN.MALF    | test | a frame length of 0 or 4 GiB closes the connection and the node goes on; an unproven connection cannot announce more than a greeting (8 883 bytes)
+NET-CONN.FLOOD   | test | at most 2n connections wait for their preamble; one packet per connection waits for the party, however fast it is sent, and one new connection; the DKG ends meanwhile
+NET-CONN.LEAK    | n/a  | the preamble only carries the claimed index (public); content: see NET-SCHED.LEAK
 
 # ----------------------------------------------------------------------- DKG
 DKG-Q.OMIT       | test | if the leader proposes nothing, another view decides

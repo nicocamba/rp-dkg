@@ -1,9 +1,11 @@
-//! The participants of every AVSS instance and the delivery loop.
+//! The parties and the delivery loop.
 //!
-//! Each instance (one per Dealer) has the n `ParticipantState` of the
-//! protocol code. The engine only carries messages: it hands each one to its
-//! receiver and puts what the receiver sends back into the network. A
-//! participant outputs its share the first time `reconstruct` gives one.
+//! Since change 23 every party is a [`Node`]: the engine holds n of them and
+//! only carries messages. It hands each one to its receiver's node and puts
+//! what the node asks for (messages, timers) back into the network, in the
+//! order the node gave them. A party outputs its share the first time
+//! `reconstruct` gives one. What only the simulator knows (each Dealer's
+//! secret, who is corrupt) stays here, outside the nodes.
 //!
 //! The public Deal travels by ideal broadcast (the Dealer sends the same
 //! message to everyone) or, since change 16 and by default, by Bracha's
@@ -33,40 +35,26 @@ use crate::primitives::domain::{interpolate_at_zero, make_evaluation_points};
 use crate::primitives::field::F;
 use crate::primitives::hygiene::secret_type;
 use crate::primitives::reed_solomon::rs_is_codeword;
-use crate::protocol::agreement::{Consensus, Message as ConsensusMessage, Output, Timer, Timing};
+use crate::protocol::agreement::{Consensus, Timing};
 use crate::protocol::avss::deal::{AvssSessionContext, BroadcastMessage, ProximityMode, run_deal};
-use crate::protocol::avss::getshare::{DealResponse, ParticipantState};
-use crate::protocol::broadcast::{RbcMessage, RbcState, Recipient};
-use crate::protocol::dkg::{DealerSet, choose_input, is_valid};
+use crate::protocol::avss::getshare::ParticipantState;
+use crate::protocol::broadcast::RbcState;
+use crate::protocol::dkg::DealerSet;
+pub use crate::protocol::node::BroadcastMode;
+use crate::protocol::node::{Action, Node, Reaction};
 use crate::wire::WireParams;
 
-/// How the public part of the Deal reaches the parties.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BroadcastMode {
-    /// Whatever the Dealer sends each party is delivered as it is. With an
-    /// honest Dealer it is an ideal broadcast; an equivocating Dealer breaks it.
-    Ideal,
-    /// Bracha's reliable broadcast with digests (change 16).
-    #[default]
-    Bracha,
-}
-
-/// The simulator's view of one AVSS: it keeps every party's share to check
-/// the run, which no real node does. Not printed, wiped (change 21).
-struct AvssInstance {
+/// What only the simulator knows about one AVSS: the Dealer's secret (to
+/// check the run, which no real node can do). Not printed, wiped (change 21).
+struct InstanceRecord {
     secret: F,
     /// Exact or FRI: the receiver needs it to read the messages.
     mode: ProximityMode,
-    parts: Vec<ParticipantState>,
-    /// Bracha state of each party (empty with ideal broadcast).
-    rbc: Vec<RbcState<BroadcastMessage>>,
-    /// AVSS share of each participant, once it has it.
-    shares: Vec<Option<F>>,
     /// The AVSS finished for at least one honest party.
     finished_somewhere: bool,
 }
 
-secret_type!(AvssInstance { wipe: [secret, shares], show: [mode, finished_somewhere] });
+secret_type!(InstanceRecord { wipe: [secret], show: [mode, finished_somewhere] });
 
 /// How an instance ended for the honest parties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,28 +118,17 @@ pub struct Simulation<'a> {
     n: usize,
     t: usize,
     x_coords: Vec<F>,
+    /// One per party (change 23).
+    nodes: Vec<Node>,
     /// Indexed by Dealer.
-    instances: Vec<Option<AvssInstance>>,
+    instances: Vec<Option<InstanceRecord>>,
     network: Network,
     broadcast: BroadcastMode,
+    uses_consensus: bool,
     scheduler: &'a mut dyn Scheduler,
     adversary: &'a mut dyn Adversary,
-    /// Q as each party received it from the agreement.
-    agreed: Vec<Option<Rc<Vec<usize>>>>,
-    /// Consensus state of each party (empty with the oracle).
-    consensus: Vec<Consensus<DealerSet>>,
-    /// Dealers whose AVSS finished for each party, in that order.
-    finished_order: Vec<Vec<usize>>,
     /// Sealed links (change 20); `None`: ideal channels.
     links: Option<Links>,
-}
-
-/// What wakes up a party's consensus.
-enum ConsensusEvent {
-    Message(usize, ConsensusMessage<DealerSet>),
-    Timer(Timer),
-    /// One more AVSS finished for the party.
-    AvssFinished,
 }
 
 impl<'a> Simulation<'a> {
@@ -165,14 +142,13 @@ impl<'a> Simulation<'a> {
             n,
             t,
             x_coords: make_evaluation_points(n)?,
+            nodes: (0..n).map(|i| Node::new(i, n, t)).collect(),
             instances: (0..n).map(|_| None).collect(),
             network: Network::new(n),
             broadcast: BroadcastMode::default(),
+            uses_consensus: false,
             scheduler,
             adversary,
-            agreed: vec![None; n],
-            consensus: Vec::new(),
-            finished_order: vec![Vec::new(); n],
             links: None,
         })
     }
@@ -258,8 +234,8 @@ impl<'a> Simulation<'a> {
     /// Q is decided by the consensus (change 17) instead of the oracle. Set
     /// it before starting the instances.
     pub fn with_consensus(mut self, timing: Timing) -> crate::Result<Self> {
-        self.consensus =
-            (0..self.n).map(|i| Consensus::new(i, self.n, self.t, timing)).collect::<crate::Result<_>>()?;
+        self.nodes = self.nodes.into_iter().map(|node| node.with_consensus(timing)).collect::<crate::Result<_>>()?;
+        self.uses_consensus = true;
         Ok(self)
     }
 
@@ -267,6 +243,7 @@ impl<'a> Simulation<'a> {
     /// starting the instances.
     pub fn with_broadcast(mut self, mode: BroadcastMode) -> Self {
         self.broadcast = mode;
+        self.nodes = self.nodes.into_iter().map(|node| node.with_broadcast(mode)).collect();
         self
     }
 
@@ -290,28 +267,12 @@ impl<'a> Simulation<'a> {
         if self.adversary.is_corrupt(dealer) {
             self.adversary.corrupt_deal(dealer, ctx, t, &mut deal);
         }
-        let parts = (0..n).map(|i| ParticipantState::new(i, n, t, ctx)).collect::<crate::Result<Vec<_>>>()?;
-        let rbc = match self.broadcast {
-            BroadcastMode::Ideal => Vec::new(),
-            BroadcastMode::Bracha => {
-                (0..n).map(|i| RbcState::new(i, n, t, dealer)).collect::<crate::Result<Vec<_>>>()?
-            }
-        };
-        self.instances[dealer] = Some(AvssInstance {
-            secret,
-            mode: ctx.proximity,
-            parts,
-            rbc,
-            shares: vec![None; n],
-            finished_somewhere: false,
-        });
-        let public = Rc::new(deal.broadcast);
-        for to in 0..n {
-            self.send(Envelope::new(dealer, to, dealer, Payload::PublicDeal(Rc::clone(&public))));
+        for node in &mut self.nodes {
+            node.open_instance(ctx)?;
         }
-        for (to, row) in deal.private.into_iter().enumerate() {
-            self.send(Envelope::new(dealer, to, dealer, Payload::PrivateRow(row)));
-        }
+        self.instances[dealer] = Some(InstanceRecord { secret, mode: ctx.proximity, finished_somewhere: false });
+        let reaction = self.nodes[dealer].send_deal(deal);
+        self.carry_out(dealer, reaction);
         Ok(())
     }
 
@@ -364,7 +325,7 @@ impl<'a> Simulation<'a> {
         if e.to >= self.n || !self.open_frame(&mut e) {
             return;
         }
-        let (n, from, to, instance) = (self.n, e.from, e.to, e.instance);
+        let (from, to, instance) = (e.from, e.to, e.instance);
         // A corrupt receiver may react on top of what its code does.
         if self.adversary.is_corrupt(to) {
             for m in self.adversary.on_receive(&e) {
@@ -373,124 +334,38 @@ impl<'a> Simulation<'a> {
                 }
             }
         }
-        match &e.payload {
+        let reaction = match e.payload {
             Payload::Agreement(q) => {
-                if from == ORACLE && self.agreed[to].is_none() {
-                    self.agreed[to] = Some(Rc::clone(q));
+                if from == ORACLE {
+                    self.nodes[to].accept_agreement(q);
                 }
                 return;
             }
-            Payload::Consensus(m) => {
-                self.drive_consensus(to, ConsensusEvent::Message(from, m.clone()));
-                return;
+            Payload::Timer(t) if from == to => self.nodes[to].on_timer(t.timer),
+            Payload::Timer(_) => return,
+            payload => {
+                let instance = (!matches!(payload, Payload::Consensus(_))).then_some(instance);
+                let Some(body) = payload.into_body() else { return };
+                self.nodes[to].receive(from, instance, body)
             }
-            Payload::Timer(t) => {
-                if from == to {
-                    self.drive_consensus(to, ConsensusEvent::Timer(t.timer));
-                }
-                return;
-            }
-            _ => {}
-        }
-        let bracha = self.broadcast == BroadcastMode::Bracha;
-        let Some(inst) = self.instances.get_mut(instance).and_then(Option::as_mut) else { return };
-        let mut response = DealResponse::default();
-        let mut broadcast_out = Vec::new();
-        let rbc_msg = match &e.payload {
-            Payload::PublicDeal(b) if bracha => Some(RbcMessage::Send(Rc::clone(b))),
-            Payload::BcEcho(h) if bracha => Some(RbcMessage::Echo(*h)),
-            Payload::BcReady(h) if bracha => Some(RbcMessage::Ready(*h)),
-            Payload::BcRequest(h) if bracha => Some(RbcMessage::Request(*h)),
-            Payload::BcReply(b) if bracha => Some(RbcMessage::Reply(Rc::clone(b))),
-            _ => None,
         };
-        if let Some(msg) = rbc_msg {
-            // The broadcast checks itself that a Send comes from the Dealer.
-            let out = inst.rbc[to].receive(from, msg);
-            broadcast_out = out.send;
-            if let Some(public) = out.delivered {
-                response = inst.parts[to].receive_public_deal(&public);
-            }
-        } else {
-            let part = &mut inst.parts[to];
-            match &e.payload {
-                // The Deal only counts if it comes from the Dealer (authenticated channel).
-                Payload::PublicDeal(b) if from == instance => response = part.receive_public_deal(b),
-                Payload::PrivateRow(row) if from == instance => response = part.receive_private_row(row),
-                Payload::Echo(echo) => response.send_ready = part.receive_echo(from, echo).send_ready(),
-                Payload::Ready => response.send_ready = part.receive_ready(from),
-                _ => {}
-            }
-        }
-        let mut finished_now = false;
-        if inst.shares[to].is_none()
-            && let Some(local) = inst.parts[to].reconstruct()
-        {
-            inst.shares[to] = Some(local.phi_share.evaluate(F::from(0u64)));
-            inst.finished_somewhere |= !self.adversary.is_corrupt(to);
-            finished_now = true;
-        }
-        for (recipient, msg) in broadcast_out {
-            let payload = match msg {
-                RbcMessage::Send(b) => Payload::PublicDeal(b),
-                RbcMessage::Echo(h) => Payload::BcEcho(h),
-                RbcMessage::Ready(h) => Payload::BcReady(h),
-                RbcMessage::Request(h) => Payload::BcRequest(h),
-                RbcMessage::Reply(b) => Payload::BcReply(b),
-            };
-            match recipient {
-                Recipient::All => {
-                    for j in 0..n {
-                        self.send(Envelope::new(to, j, instance, payload.clone()));
-                    }
-                }
-                Recipient::One(j) => self.send(Envelope::new(to, j, instance, payload)),
-            }
-        }
-        for (j, echo) in response.echoes {
-            self.send(Envelope::new(to, j, instance, Payload::Echo(echo)));
-        }
-        if response.send_ready {
-            for j in 0..n {
-                self.send(Envelope::new(to, j, instance, Payload::Ready));
-            }
-        }
-        if finished_now {
-            self.finished_order[to].push(instance);
-            self.drive_consensus(to, ConsensusEvent::AvssFinished);
-        }
+        self.carry_out(to, reaction);
     }
 
-    /// Hands an event to the consensus of `p` and carries out what it asks.
-    fn drive_consensus(&mut self, p: usize, event: ConsensusEvent) {
-        if self.consensus.is_empty() {
-            return;
+    /// Does what node `p` asked, in its order.
+    fn carry_out(&mut self, p: usize, reaction: Reaction) {
+        if let Some(d) = reaction.finished
+            && !self.adversary.is_corrupt(p)
+            && let Some(record) = self.instances.get_mut(d).and_then(Option::as_mut)
+        {
+            record.finished_somewhere = true;
         }
-        let (n, t) = (self.n, self.t);
-        let out: Output<DealerSet> = {
-            let instances = &self.instances;
-            let finished = |d: usize| instances.get(d).and_then(Option::as_ref).is_some_and(|i| i.shares[p].is_some());
-            let valid = |q: &DealerSet| is_valid(q, n, t, finished);
-            let c = &mut self.consensus[p];
-            match event {
-                ConsensusEvent::Message(from, m) => c.receive(from, m, &valid),
-                ConsensusEvent::Timer(timer) => c.on_timer(timer, &valid),
-                ConsensusEvent::AvssFinished if c.is_started() => c.recheck(&valid),
-                ConsensusEvent::AvssFinished => match choose_input(&self.finished_order[p], n, t) {
-                    Some(input) => c.start(input, &valid),
-                    None => Output::default(),
-                },
-            }
-        };
-        if let Some(q) = out.decided {
-            self.agreed[p] = Some(Rc::new(q));
-        }
-        for (timer, duration) in out.timers {
-            self.network.set_timer(p, timer, duration);
-        }
-        for m in out.broadcast {
-            for j in 0..n {
-                self.send(Envelope::new(p, j, 0, Payload::Consensus(m.clone())));
+        for action in reaction.actions {
+            match action {
+                Action::Send { to, instance, body } => {
+                    self.send(Envelope::new(p, to, instance.unwrap_or(0), Payload::from_body(body)))
+                }
+                Action::SetTimer { timer, after } => self.network.set_timer(p, timer, after),
             }
         }
     }
@@ -524,15 +399,20 @@ impl<'a> Simulation<'a> {
 
     /// Bracha state of `party` in the AVSS of `dealer` (`None` with ideal broadcast).
     pub fn broadcast_state(&self, dealer: usize, party: usize) -> Option<&RbcState<BroadcastMessage>> {
-        self.instances.get(dealer)?.as_ref()?.rbc.get(party)
+        self.nodes.get(party)?.broadcast_state(dealer)
     }
 
     pub fn participant(&self, dealer: usize, party: usize) -> Option<&ParticipantState> {
-        self.instances.get(dealer)?.as_ref()?.parts.get(party)
+        self.nodes.get(party)?.participant(dealer)
     }
 
     pub fn share(&self, dealer: usize, party: usize) -> Option<F> {
-        *self.instances.get(dealer)?.as_ref()?.shares.get(party)?
+        self.nodes.get(party)?.share(dealer)
+    }
+
+    /// The node of `party` (change 23).
+    pub fn node(&self, party: usize) -> Option<&Node> {
+        self.nodes.get(party)
     }
 
     pub fn secret(&self, dealer: usize) -> Option<F> {
@@ -550,11 +430,11 @@ impl<'a> Simulation<'a> {
 
     /// Consensus state of `party` (`None` with the oracle).
     pub fn consensus(&self, party: usize) -> Option<&Consensus<DealerSet>> {
-        self.consensus.get(party)
+        self.nodes.get(party)?.consensus()
     }
 
     pub fn uses_consensus(&self) -> bool {
-        !self.consensus.is_empty()
+        self.uses_consensus
     }
 
     /// Virtual time of the network.
@@ -568,11 +448,11 @@ impl<'a> Simulation<'a> {
 
     /// Dealers whose AVSS finished for `party`, in that order.
     pub fn finished_order(&self, party: usize) -> &[usize] {
-        &self.finished_order[party]
+        self.nodes[party].finished_order()
     }
 
     pub fn agreed(&self, party: usize) -> Option<&[usize]> {
-        self.agreed.get(party)?.as_deref().map(Vec::as_slice)
+        self.nodes.get(party)?.agreed()
     }
 
     /// Dealers whose AVSS finished for at least one honest party.

@@ -14,6 +14,7 @@ pub mod EchoRobustnessSetup;
 pub mod ExactModeSetup;
 pub mod HandshakeSetup;
 pub mod Matrix;
+pub mod NetSetup;
 pub mod ParallelDkgSetup;
 pub mod ReadyAndReconstructionSetup;
 pub mod SealedSetup;

@@ -21,6 +21,17 @@ const NO_INSTANCE: u16 = u16::MAX;
 /// something else hashed or sealed with the same key.
 const HEADER_PREFIX: u8 = 0x10;
 
+/// The header session of a DKG whose AVSS use `session_id`: the first 16
+/// bytes of its SHA-256 (the AVSS session id may have any length). The
+/// simulator's links and a party on a real network compute it the same way.
+pub fn session_of(session_id: &[u8]) -> [u8; SESSION_BYTES] {
+    use sha2::{Digest, Sha256};
+    let h: [u8; 32] = Sha256::new().chain_update(b"dkg_avss wire session").chain_update(session_id).finalize().into();
+    let mut s = [0u8; SESSION_BYTES];
+    s.copy_from_slice(&h[..SESSION_BYTES]);
+    s
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub session: [u8; SESSION_BYTES],

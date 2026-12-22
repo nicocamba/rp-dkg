@@ -11,6 +11,6 @@ pub fn channel_pair() -> (SecureChannel, SecureChannel) {
     let (a, b) = (Identity::generate(rng), Identity::generate(rng));
     let (init, hello) = Initiator::start(&a, 0, 1, &b.public_key(), rng);
     let (resp, answer) = Responder::answer(&b, 1, 0, &a.public_key(), &hello, rng);
-    let (chan_a, finish) = init.finish(&answer).unwrap();
+    let (chan_a, finish) = init.finish(&a, &answer).unwrap();
     (chan_a, resp.finish(&finish).unwrap())
 }

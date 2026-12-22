@@ -14,7 +14,9 @@
 //! | 4 | [`protocol::agreement`] | Partially synchronous consensus without signatures (UAC) |
 //! | 5 | [`protocol::dkg`] | The DKG: which Dealers count (Q) and the global share |
 //! | 6 | [`wire`] | The bytes on the wire: a strict encoding of every message, and the sealed header |
-//! | - | [`simulator`] | Network, clock, delivery order and adversary, to run the layers above |
+//! | 7 | [`protocol::node`] | One party: layers 2-5 together, messages in, messages and timers out (sans-IO) |
+//! | 8 | [`net`] | One party on a real network: greetings, sealing, TCP transport |
+//! | - | [`simulator`] | Network, clock, delivery order and adversary: moves n nodes |
 //! | - | [`runs`] | Complete runs with fault plans (the demos and most tests start here) |
 //!
 //! Rust translation of the C++/NTL project (folder `DKG`): `primitives`
@@ -24,6 +26,7 @@
 
 pub mod channel;
 pub mod error;
+pub mod net;
 pub mod primitives;
 pub mod protocol;
 pub mod runs;
