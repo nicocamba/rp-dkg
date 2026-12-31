@@ -4,13 +4,14 @@
 
 use std::cell::Cell;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use dkg_avss::F;
-use dkg_avss::channel::{Identity, PublicKey, SecureChannel};
+use dkg_avss::channel::pairkey::install_all;
+use dkg_avss::channel::{Identity, PairKeys, PublicKey, SecureChannel};
 use dkg_avss::net::tcp::{self, RunReport, TcpConfig};
 use dkg_avss::net::{Limits, Party, PartyConfig, Refusals};
 use dkg_avss::protocol::agreement::Timing;
@@ -35,6 +36,18 @@ pub fn public_keys(n: usize) -> Vec<PublicKey> {
     (0..n).map(|i| Identity::from_seed(&identity_seed(i)).public_key()).collect()
 }
 
+/// The pair keys of party i of the test cluster (change 27): every box is
+/// sealed and opened once per test binary, as an installation would.
+pub fn pair_keys(i: usize) -> PairKeys {
+    use rand::SeedableRng;
+    static ALL: OnceLock<Vec<PairKeys>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let ids: Vec<Identity> = (0..N).map(|k| Identity::from_seed(&identity_seed(k))).collect();
+        install_all(&ids, &mut rand::rngs::StdRng::seed_from_u64(26))
+    })[i]
+        .clone()
+}
+
 pub fn config(me: usize, mode: ProximityMode) -> PartyConfig {
     PartyConfig {
         me,
@@ -54,6 +67,7 @@ pub fn party(me: usize, keys: &[PublicKey]) -> Party {
         config(me, ProximityMode::Exact),
         Identity::from_seed(&identity_seed(me)),
         keys.to_vec(),
+        pair_keys(me),
         [me as u8 + 1; 32],
     )
     .expect("valid party")
@@ -66,7 +80,7 @@ pub fn party_in_dkg(me: usize, keys: &[PublicKey], number: u64, channels: Channe
     cfg.session_id = format!("net test session {number}").into_bytes();
     cfg.number = number;
     let seed = [me as u8 + 1 + 16 * number as u8; 32];
-    Party::new(cfg, Identity::from_seed(&identity_seed(me)), keys.to_vec(), seed)
+    Party::new(cfg, Identity::from_seed(&identity_seed(me)), keys.to_vec(), pair_keys(me), seed)
         .expect("valid party")
         .with_channels(channels)
 }
@@ -299,4 +313,31 @@ impl Wire {
 /// An identity that is nobody's in the cluster (the attacker's own key).
 pub fn stranger() -> Identity {
     Identity::from_seed(&[0xee; 32])
+}
+
+/// A `Hello` for party `to` that claims to come from `from`, made with the
+/// stranger's key. `pair`: the pair key it is tagged with (a stolen one, or
+/// the one of a corrupt `from`); without it the tag is junk. For the DKG of
+/// [`config`].
+pub fn hello_as(from: usize, to: usize, pair: Option<&PairKeys>) -> (dkg_avss::channel::Initiator, Vec<u8>) {
+    use dkg_avss::net::Packet;
+    let keys = public_keys(N);
+    let (init, hello) = dkg_avss::channel::Initiator::start(&stranger(), from, to, &keys[to], &mut rand::thread_rng());
+    let mut bytes = Packet::Hello { hello: Box::new(hello), mac: [0xa5; 16] }.to_bytes();
+    if let Some(pair) = pair {
+        greeting_step(from, to, &[]).sign(pair, &mut bytes);
+    }
+    (init, bytes)
+}
+
+/// The context of a greeting step in the DKG of [`config`].
+pub fn greeting_step(from: usize, to: usize, answers: &[u8]) -> dkg_avss::net::GreetingStep<'_> {
+    let cfg = config(to, ProximityMode::Exact);
+    dkg_avss::net::GreetingStep {
+        session: dkg_avss::wire::header::session_of(&cfg.session_id),
+        number: cfg.number,
+        from,
+        to,
+        answers,
+    }
 }

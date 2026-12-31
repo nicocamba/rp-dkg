@@ -17,8 +17,8 @@ fn samples() -> Vec<Packet> {
     let (_, finish) = init.finish(&a, &answer).unwrap();
     let (mut ca, _) = greet(&a, &b);
     vec![
-        Packet::Hello(Box::new(hello)),
-        Packet::Answer(Box::new(answer)),
+        Packet::Hello { hello: Box::new(hello), mac: [3; 16] },
+        Packet::Answer { answer: Box::new(answer), mac: [4; 16] },
         Packet::Finish(finish),
         Packet::Sealed { instance: Some(3), sealed: ca.seal(b"h", b"message") },
         Packet::Sealed { instance: None, sealed: ca.seal(b"h", b"consensus") },

@@ -73,10 +73,10 @@ CH-HS.DUP        | test | the same Hello twice does not open a second channel
 CH-HS.ORDER      | test | a Finish before its Answer, or an Answer without a Hello, is rejected
 CH-HS.FORGE      | test | any changed byte in the greeting is detected
 CH-HS.EQUIV      | n/a  | a greeting is between two parties only
-CH-HS.SPOOF      | test | nobody without the private key of A (or B) can greet as A (or answer as B)
-CH-HS.REPLAY     | test | a recorded Hello does not open a channel again
+CH-HS.SPOOF      | test | nobody without the private key of A (or B) can greet as A (or answer as B); without the pair key a Hello or Answer is dropped before any HQC work, and a tag made for another session, DKG, pair or Hello does not verify (net::party)
+CH-HS.REPLAY     | test | a recorded Hello does not open a channel again; one whose greeting is over gets no Answer and uses up no turn (net::party)
 CH-HS.MALF       | test | short, long or random bytes are rejected without panicking
-CH-HS.FLOOD      | test | one Answer per peer per interval and at most two half-open greetings per peer (net::party)
+CH-HS.FLOOD      | test | a forged Hello or Answer costs one MAC (no HQC work, no turn used); one Answer per peer per interval and at most two half-open greetings per peer for tagged Hellos (net::party)
 CH-HS.LEAK       | test | every greeting gives new keys (an old key says nothing about the new ones)
 
 CH-MSG.OMIT      | test | a dropped message does not stop the next ones from opening
@@ -188,7 +188,7 @@ AV-READY.EQUIV   | n/a  | a Ready carries no content
 AV-READY.SPOOF   | test | a Ready with a sender index out of range is ignored, without panicking
 AV-READY.REPLAY  | test | a Ready moved to another instance or session does not open: both are in the sealed header
 AV-READY.MALF    | test | the wire codec: a Ready is one byte, anything after it is rejected
-AV-READY.FLOOD   | n/a  | one Ready per sender (DUP)
+AV-READY.FLOOD   | test | a repeated Ready, or any message that changes nothing, does not make the party try its share again (a decoding of V in FRI mode)
 AV-READY.LEAK    | n/a  | a Ready carries no secret
 
 # ------------------------------------------------- agreement (UAC consensus)
@@ -311,23 +311,23 @@ NET-PKT.LEAK     | n/a  | see NET-SCHED.LEAK
 NET-PEER.OMIT    | test | a greeting without answer sends the same Hello again (no HQC work); a peer that restarted is greeted again; after a long cut, or when a channel is replaced, what was lost is sent again
 NET-PEER.DUP     | test | the network copies every packet: one channel per pair, every copy refused, same key
 NET-PEER.ORDER   | test | nothing is sealed for a peer until it shows in this DKG that it has the channel; a party that missed DKGs ratchets up to this one; a network slower than the retry time still greets
-NET-PEER.FORGE   | test | a forged Answer or Finish is refused and the true one still completes the greeting
+NET-PEER.FORGE   | test | a forged Answer is refused by its tag before the two decapsulations, a forged Finish by its confirmation; the true ones still complete the greeting
 NET-PEER.EQUIV   | n/a  | a greeting is between two parties only
-NET-PEER.SPOOF   | test | a stranger cannot greet as P_j; a Hello from a higher index or from oneself is refused; a channel is never replaced by an unfinished greeting
-NET-PEER.REPLAY  | test | a recorded Hello and Finish played again do not open a channel nor replace the one there; a Ping of an earlier DKG confirms nothing
+NET-PEER.SPOOF   | test | a stranger cannot greet as P_j (no Answer, no state), not even with a stolen pair key (its Answer is for P_j's key); a Hello from a higher index or from oneself is refused; a channel is never replaced by an unfinished greeting
+NET-PEER.REPLAY  | test | a recorded Hello and Finish played again do not open a channel nor replace the one there; recorded Hellos played in turn use up no turn of the true party; a Ping of an earlier DKG confirms nothing
 NET-PEER.MALF    | test | bytes that are no packet, and sealed bytes that are no message, are refused and counted; the DKG ends
-NET-PEER.FLOOD   | test | 100 Hellos give one Answer; at most two half-open greetings per peer; nothing is kept of what comes before the channel; one copy of each retransmission, of two views
+NET-PEER.FLOOD   | test | forged Hellos give nothing; 100 tagged Hellos give one Answer; a Hello every interval from P_j's address does not keep P_j out; at most two half-open greetings per peer; nothing is kept of what comes before the channel; one copy of each retransmission; a peer that reconnects in a loop gets everything once per interval, nothing dropped
 NET-PEER.LEAK    | test | the keys of a DKG are erased when it ends: those of the next one do not open what was recorded (sizes and timing: see NET-SCHED.LEAK)
 
 NET-CONN.OMIT    | test | a connection that sends no preamble, or proves nothing, is closed after its timeout
-NET-CONN.DUP     | test | at most two unproven connections per claimed party
-NET-CONN.ORDER   | test | a connection cut in the middle of the DKG is dialed again, proved with a Ping, everything is sent again and the DKG ends
-NET-CONN.FORGE   | test | a bad preamble, or a claim of a higher index, of oneself or out of range, is refused at once
+NET-CONN.DUP     | test | at most two connections per party whose greeting is under way: the newest stays
+NET-CONN.ORDER   | test | a connection cut in the middle of the DKG is dialed again, proved with a Ping, everything is sent again and the DKG ends; of a party's connections, the one accepted last is kept, whichever proves itself first
+NET-CONN.FORGE   | test | a bad preamble, a claim of a higher index, of oneself or out of range, or a first packet that vouches for nobody (forged Hello, junk, a Ping or sealed message that does not open) is refused at once
 NET-CONN.EQUIV   | n/a  | a connection joins two parties only
-NET-CONN.SPOOF   | test | a connection claiming P_j gets no sealed message until it proves it is P_j; a claim from another IP than P_j's is refused
+NET-CONN.SPOOF   | test | a connection from an address of no party that dials this one is closed as it comes (unless an installed address is unspecified); one claiming P_j gets no sealed message until it proves it is P_j; a claim from another IP than P_j's is refused; connections held from P_j's own address do not keep P_j out
 NET-CONN.REPLAY  | test | a Ping played again proves nothing (its counter is used); a live relay is liveness only (doc 05)
-NET-CONN.MALF    | test | a frame length of 0 or 4 GiB closes the connection and the node goes on; an unproven connection cannot announce more than a greeting (8 883 bytes)
-NET-CONN.FLOOD   | test | at most 2n connections wait for their preamble; one packet per connection waits for the party, however fast it is sent, and one new connection; the DKG ends meanwhile
+NET-CONN.MALF    | test | a frame length of 0 or 4 GiB closes the connection and the node goes on; an unproven connection cannot announce more than a greeting (8 899 bytes)
+NET-CONN.FLOOD   | test | at most 8 connections per address wait for their first packet and 2n in all, the oldest pushed out: 150 connections held from another address, or from P_1's, do not keep P_1 out; one packet per connection waits for the party, however fast it is sent; a participant that reconnects in a loop gets everything once per interval; the DKG ends meanwhile
 NET-CONN.LEAK    | n/a  | the preamble only carries the claimed index (public); content: see NET-SCHED.LEAK
 
 # ----------------------------------------------------------------------- DKG

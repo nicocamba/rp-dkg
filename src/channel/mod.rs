@@ -12,6 +12,10 @@
 //!   other is, and keeps old traffic safe if a long-term key is stolen later.
 //! - [`session`]: the sealed envelope of every message (Ascon-AEAD128 with a
 //!   counter), replay rejection and key ratcheting.
+//! - [`pairkey`]: one secret per pair, made at installation from two boxes
+//!   (one each way) that only their receiver can open, that tags the first
+//!   two steps of the greeting (changes 27 and 28): a forged one is dropped
+//!   before any HQC work.
 //! - [`mesh`]: the channels of every pair, and when to renew them: ratchet
 //!   after each DKG, greet again every K DKGs or after a reboot (change 20).
 //!
@@ -22,11 +26,13 @@
 pub mod handshake;
 pub mod kem;
 pub mod mesh;
+pub mod pairkey;
 pub mod session;
 
 pub use handshake::{Answer, Finish, Hello, Initiator, Responder};
 pub use kem::{Identity, PublicKey};
 pub use mesh::{Mesh, Renewal};
+pub use pairkey::{KeyBox, PairKeys};
 pub use session::{SealedMessage, SecureChannel};
 
 use std::fmt;

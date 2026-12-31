@@ -51,7 +51,9 @@ fn the_keys_of_the_next_dkg_do_not_open_what_was_recorded_in_this_one() {
     let mut cfg = party_in_dkg(1, &public_keys(N), 1, no_channels()).config().clone();
     cfg.number = 2;
     let id = dkg_avss::channel::Identity::from_seed(&crate::common::NetSetup::identity_seed(1));
-    let mut spy = dkg_avss::net::Party::new(cfg, id, public_keys(N), [9; 32]).unwrap().with_channels(stolen);
+    let mut spy = dkg_avss::net::Party::new(cfg, id, public_keys(N), crate::common::NetSetup::pair_keys(1), [9; 32])
+        .unwrap()
+        .with_channels(stolen);
     assert!(!spy.on_packet(0, &recorded[1], 0).authentic);
     assert_eq!(spy.refused().tampered, 1, "it does not open (it is not refused as a copy)");
 }

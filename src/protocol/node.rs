@@ -74,9 +74,11 @@ struct Instance {
     rbc: Option<RbcState<BroadcastMessage>>,
     /// The node's AVSS share, once it has it.
     share: Option<F>,
+    /// Times the share was tried (each one may be a decoding of the whole V).
+    attempts: usize,
 }
 
-secret_type!(Instance { wipe: [share], show: [mode] });
+secret_type!(Instance { wipe: [share], show: [mode, attempts] });
 
 /// What wakes up the consensus.
 enum ConsensusEvent {
@@ -140,7 +142,7 @@ impl Node {
             BroadcastMode::Bracha => Some(RbcState::new(me, n, t, dealer)?),
         };
         let slot = self.instances.get_mut(dealer).ok_or(crate::Error::InvalidArgument("Dealer out of range"))?;
-        *slot = Some(Instance { mode: ctx.proximity, part, rbc, share: None });
+        *slot = Some(Instance { mode: ctx.proximity, part, rbc, share: None, attempts: 0 });
         Ok(())
     }
 
@@ -171,6 +173,9 @@ impl Node {
         let n = self.n;
         let bracha = self.broadcast == BroadcastMode::Bracha;
         let Some(inst) = self.instances.get_mut(instance).and_then(Option::as_mut) else { return r };
+        // What the share depends on: V (it only grows) and the Ready count.
+        let progress = |part: &ParticipantState| (part.valid_pairs().len(), part.ready_count());
+        let before = progress(&inst.part);
         let mut response = DealResponse::default();
         let mut broadcast_out = Vec::new();
         let (rbc_msg, body) = match body {
@@ -199,8 +204,15 @@ impl Node {
                 _ => {}
             }
         }
+        // Only a new value or a new Ready can complete the share. A repeated or
+        // useless message must not cost a decoding: in FRI mode with n = 512
+        // a failed one takes about 0.6 s (change 26).
         if inst.share.is_none()
-            && let Some(local) = inst.part.reconstruct()
+            && progress(&inst.part) != before
+            && let Some(local) = {
+                inst.attempts += 1;
+                inst.part.reconstruct()
+            }
         {
             inst.share = Some(local.phi_share.evaluate(F::from(0u64)));
             r.finished = Some(instance);
@@ -291,6 +303,12 @@ impl Node {
 
     fn instance(&self, dealer: usize) -> Option<&Instance> {
         self.instances.get(dealer)?.as_ref()
+    }
+
+    /// How many times the node tried to get its share in the AVSS of
+    /// `dealer`: at most once per new Echo value or new Ready.
+    pub fn share_attempts(&self, dealer: usize) -> usize {
+        self.instance(dealer).map_or(0, |i| i.attempts)
     }
 
     /// The node's share in the AVSS of `dealer`, once it has it.

@@ -11,6 +11,9 @@ publish = false
 ark-ff = "0.5"
 ascon-aead = "0.6.1"
 hkdf = "0.12"
+# HMAC-SHA256 tags of the greeting (change 26). Already built as a part of
+# hkdf: it adds nothing new to the build.
+hmac = "0.12"
 hqc-kem = "0.1.0-rc.3"
 # Randomness: rand 0.8 is the version used by ark-ff 0.5 (UniformRand).
 rand = "0.8"
@@ -37,3 +40,8 @@ needless_range_loop = "allow"
 [lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
+
+[dev-dependencies]
+# Only for the tests of the address filter (change 26): to connect from
+# 127.0.0.2, which the standard library cannot choose. Not in the binaries.
+socket2 = "0.5"

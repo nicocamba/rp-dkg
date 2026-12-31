@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::common::NetSetup::{N, Wire, config, identity_seed};
+use crate::common::NetSetup::{N, Wire, config, identity_seed, pair_keys};
 use dkg_avss::channel::Identity;
 use dkg_avss::net::Party;
 use dkg_avss::protocol::avss::deal::ProximityMode;
@@ -15,6 +15,7 @@ fn sizes(salt: u8) -> BTreeMap<&'static str, (usize, BTreeSet<usize>)> {
             config(i, ProximityMode::Exact),
             Identity::from_seed(&identity_seed(i)),
             keys.to_vec(),
+            pair_keys(i),
             [salt ^ i as u8; 32],
         )
         .unwrap()

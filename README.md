@@ -173,7 +173,7 @@ Requires Rust ≥ 1.85 (edition 2024).
 ```sh
 git clone https://github.com/nicocamba/rp-dkg.git
 cd rp-dkg
-cargo test --release                       # the 296 tests
+cargo test --release                       # the 326 tests
 cargo run --release --bin dkg_demo         # a full DKG, n = 16, t = 3
 cargo run --release --bin avss_demo        # one AVSS instance
 DKG_VERBOSE=1 cargo run --release --bin dkg_demo   # narrate what happens underneath
@@ -187,12 +187,29 @@ cargo run --release --bin dkg_node -- cluster --dkgs 3 --renew-every 2 # 3 DKGs,
 ```
 
 `cluster` writes a test deployment to `target/cluster` (addresses and public
-keys of all nodes, and each node's private seed), starts 16 `dkg_node run`
+keys of all nodes, each node's private seed, and its pair keys), starts 16 `dkg_node run`
 processes and checks that they agree on `Q` and that their shares lie on one
 polynomial of degree `t`. Each node can also be started alone with
 `dkg_node run --dir DIR --id I`, for example on different machines with
 `keygen --host`. A node that restarts joins again at DKG `k` with
 `--first-dkg k`.
+
+Every pair of nodes also shares a secret key, used only to tag greetings
+so that nobody else can make a node do HQC work. It is set up once, before
+launch, in two steps: `dkg_node boxes --id I` seals a box for every other
+node with that node's HQC public key (public, 4 437 bytes each), and
+`dkg_node open-boxes --id I` opens the boxes sealed for `I`. Each pair has
+two boxes, one each way, and its key mixes both halves: only the receiver
+can open a box, so whoever carries the boxes learns nothing, and whoever
+swaps them learns no key either (that pair simply cannot greet, which
+shows). `keygen` does both steps for the test cluster.
+
+The only file that must reach every node unchanged is `cluster.txt`
+(indices, addresses and public keys). `dkg_node fingerprint` prints a
+64-character hash of it; every node prints it when it starts, and
+`run --expect HASH` refuses to start on any other. Nodes need fixed
+addresses: `0.0.0.0` is refused, since connections are only accepted from
+the installed addresses.
 
 The demos never print shares or secrets, only who received a share. With
 `DKG_VERBOSE=1` the runs narrate every phase (still without secret values).
@@ -200,6 +217,8 @@ The demos never print shares or secrets, only who received a share. With
 More:
 
 ```sh
+cargo run --release --example protocol_costs   # compute per sub-protocol, latency over modelled networks, memory
+cargo run --release --example greeting_costs   # installation boxes, greeting tags, forged greetings
 cargo run --release --example benchmark        # Deal and verification timings
 cargo run --release --example sealed_cost      # bytes and time of sealing and greeting
 cargo run --release --example consensus_cost   # messages of the consensus, good and bad cases
@@ -228,14 +247,14 @@ println!("agreed dealers: {:?}", out.agreed_dealers); // shares are never printe
 
 ## How it is tested
 
-**296 tests**, in three binaries plus unit tests:
+**326 tests**, none ignored, in three binaries plus unit tests:
 
 | Folder | Question | Tests |
 |---|---|---|
 | `tests/correctness/` | Does it work when everybody is honest? (including 16 nodes over real TCP, one of them restarting between DKGs) | 61 |
-| `tests/security/` | What if someone cheats? One file per message type an attacker controls. | 205 |
+| `tests/security/` | What if someone cheats? One file per message type an attacker controls. | 227 |
 | `tests/regression/` | Do past attacks stay fixed, and does Rust still match the C++ reference byte for byte? | 9 |
-| `src/` | Unit tests of internals | 21 |
+| `src/` | Unit tests of internals (26), and of the `dkg_node` binary: installation, fingerprint, addresses (3) | 29 |
 
 ### The attack matrix
 
@@ -251,7 +270,7 @@ states what must happen, or why it does not apply. Every security test
 names the cells it covers with a `/// Covers:` line, and a test checks that
 the tags and the matrix agree.
 
-**Today all 205 cells that need a test are covered.** The other 95 do not
+**Today all 206 cells that need a test are covered.** The other 94 do not
 apply (for example, local computations cannot be spoofed).
 
 Some examples of what the tests check:
@@ -334,8 +353,42 @@ sent in total, of which ≈ 1.9 MB are the 120 greetings. A DKG that reuses
 the channels of the previous one takes about a third of the time and half
 the bytes.
 
-These timings come from a PC. They have not yet been measured on embedded
-hardware.
+### The whole protocol, sub-protocol by sub-protocol
+
+Measured with `examples/protocol_costs.rs` on one fast laptop core
+(`n = 16`, exact mode). Compute per node and per DKG, without channels:
+
+| Sub-protocol | ms per node |
+|---|---|
+| Deal (once per node) | 0.11 |
+| AVSS Echo and Ready (and the share) | 0.36 |
+| Bracha Send, Echo and Ready, including the Deal check on delivery (0.11) | 0.39 |
+| Consensus (UAC) | 0.02 |
+| **Total** | **0.88** |
+
+With the channels (HQC greeting, Ascon sealing) a node computes **2.5 ms
+per DKG** and 16 ms in a DKG that greets (every 10 DKGs), sends 144 KB
+(264 KB with greetings) and needs about 1 MB for the protocol state. On a
+network, the DKG is bound by rounds, not compute: a DKG on existing
+channels takes 10 one-way delays (2 to confirm the channels, 3 for Bracha,
+2 for the AVSS, 3 for the consensus), and one that greets takes 12. In a
+discrete-event model where every node is a processor running the measured
+code:
+
+| Network (one-way delay, uplink) | DKG with greetings | Next DKGs |
+|---|---|---|
+| none (compute only) | 20 ms | 2.7 ms |
+| LAN (0.25 ms, 1 Gbit/s) | 21 ms | 4 ms |
+| same country (10 ms, 100 Mbit/s) | 138 ms | 108 ms |
+| same continent (25 ms) | 329 ms | 267 ms |
+| intercontinental (75 ms) | 964 ms | 800 ms |
+
+`n = 32` takes about as long (bound by delays); compute and bytes grow
+with `n²` per node (`n = 64`: 50 ms and 3 MB per node and DKG). The model
+has no packet loss nor TCP slow start. Not yet measured on embedded
+hardware: a Raspberry Pi-class board (a few times slower per core) or any
+small 64-bit Linux board is enough, with fixed addresses and about 10 MB of
+memory per node.
 
 ## Code layout
 
@@ -366,14 +419,14 @@ src/
     node.rs            one party: all of the above, messages in, messages out
   wire/                layer 6: strict byte encoding and sealed header
   net/                 layer 8: one party on a real network
-    packet.rs          Hello, Answer, Finish, Sealed, Ping: strict, bounded
+    packet.rs          Hello, Answer, Finish, Sealed, Ping: strict, bounded; greetings tagged
     party.rs           node + its own channels: greetings, sealing, resend (sans-IO)
-    tcp.rs             TCP transport with std threads: framing, who dials, when a connection is trusted
+    tcp.rs             TCP transport with std threads: framing, who may connect, when a connection is trusted
   simulator/           the network that moves n nodes: schedulers, adversaries, virtual time, sealed links
   runs/                complete runs with fault plans (what the demos and tests use)
-  bin/                 avss_demo, dkg_demo, dkg_node (one node on TCP; keygen, run, cluster)
+  bin/                 avss_demo, dkg_demo, dkg_node (one node on TCP; keygen, boxes, open-boxes, fingerprint, run, cluster)
 tests/                 correctness/, security/ (+ matrix.txt), regression/, common/
-examples/              benchmark, sealed_cost, consensus_cost, coverage
+examples/              protocol_costs, benchmark, sealed_cost, consensus_cost, greeting_costs, coverage
 tools/cpp_exporter/    test-vector generator against the C++ reference
 ```
 
@@ -413,6 +466,9 @@ choosing. The main ones:
 | Key renewal | greet, ratchet each DKG, greet every K DKGs | greet every DKG (+86 % traffic) or only once (no healing after a key theft) |
 | Transport for the demo | TCP with standard-library threads | `tokio`: scales to thousands of connections, not needed for `n = 16`, too heavy for a microcontroller |
 | When a connection is trusted | after its first authentic packet (a 25-byte `Ping` on reconnection) | its claimed index: anyone could divert a party's messages; a full HQC greeting per connection: repeats the HQC work at every cut |
+| Who may start a greeting | a 16-byte HMAC tag with a key per pair, made once from two HQC boxes (one each way) that only their receiver opens, checked before any HQC work | a resumption key after the first greeting: does not protect the first greeting nor one after a restart; keys chosen by the installer: the installer would know them |
+| What must reach the nodes authentically | only `cluster.txt`, checked by its fingerprint; boxes may be swapped without revealing a key | an installer signature: needs a signature scheme and makes the installer a single point of failure; one box per pair: the boxes would need authenticity too |
+| Who may connect | the installed addresses of the parties that dial; the first packet must prove something; the oldest waiting connection makes room | first come, first served: anyone can fill the slots |
 | A peer that restarted | a `Ping` on every channel at the start of each DKG; greet again if it does not answer | an unauthenticated "I lost my keys" notice: anyone could force HQC work with it |
 | Packets waiting to be processed | one per connection, with TCP backpressure | one bounded queue for all: a flooder fills it and honest messages stay out |
 | Traffic analysis | measured and documented | padding everything to the largest message: about 10× the bytes |
@@ -420,6 +476,12 @@ choosing. The main ones:
 
 ## Limitations and next steps
 
+- **Security status.** The study of attacks on the implementation is closed
+  for now: every cell of the attack matrix has a test or a reason, no
+  finding of the audits is open, and every defence of the network layer has
+  been removed on purpose to check that a test fails. Out of scope: timing
+  and other side channels, physical attacks, an independent review of the
+  `hqc-kem` release candidate, coverage-guided fuzzing and formal proofs.
 - **Real network, first version.** The DKG runs over TCP between separate
   processes, with reconnection and channels kept across DKGs, but it has
   only been run on one machine, with millisecond timers. Next: slow links
@@ -430,10 +492,19 @@ choosing. The main ones:
 - **Fixed retransmission period.** While undecided, the consensus repeats its
   messages at a fixed rate, which adds load to a network that is already
   slow. To be revisited with the slow links.
-- **Delays from the network side.** A stranger can make a node answer one
-  forged greeting per peer per interval, which delays the true greeting
-  until it is retried; someone on the path can drop or relay packets. None
-  of this can change the key or reveal anything.
+- **Deployment needs.** Only `cluster.txt` must arrive unchanged (compare
+  its fingerprint over a trusted channel and start with `--expect`); nodes
+  need fixed IP addresses. Before a real deployment: each node should
+  create its own identity (today `keygen` creates all of them in one
+  place, which is fine for a test bench), the testing flag
+  `--print-share` should go, `t`, the mode and the session should join the
+  fingerprint, and the key files need disk protection.
+- **Denial of service.** A stranger without pair keys can no longer make a
+  node do HQC work or use up a party's greeting turns, nor keep a party
+  out by filling the connection slots (measured: the party gets in within
+  about 120 ms during the attack). A corrupt participant can still delay
+  its own greetings with the parties above it, and someone on the path can
+  drop or relay packets (outside the network assumption).
 - **Traffic analysis.** Message sizes reveal the message type (and so the
   progress of the protocol); they are not padded.
 - **Network assumption.** The network of the mission (direct links, relays

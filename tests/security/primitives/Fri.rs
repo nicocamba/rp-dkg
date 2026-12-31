@@ -198,3 +198,39 @@ fn psi_and_its_openings_reveal_nothing_about_the_secret_to_t_parties() {
         }
     }
 }
+
+/// Covers: PR-FRI.MALF, WIRE.MALF.
+#[test]
+fn a_dealer_that_changes_any_byte_of_its_fri_proof_crashes_nobody() {
+    use dkg_avss::protocol::avss::deal::{AvssSessionContext, ProximityMode, run_deal};
+    use dkg_avss::protocol::avss::getshare::ParticipantState;
+    use dkg_avss::wire::{Body, WireParams, decode, encode};
+    use rand::{Rng, RngCore};
+    use std::rc::Rc;
+    let (n, t) = (16, 3);
+    let mut rng = rand::thread_rng();
+    let ctx = AvssSessionContext { session_id: b"fri fuzz".to_vec(), dealer_index: 2, proximity: ProximityMode::Fri };
+    let deal = run_deal(dkg_avss::primitives::field::random_element(&mut rng), n, t, &ctx, &mut rng).unwrap();
+    let p = WireParams { n, t, mode: ProximityMode::Fri };
+    let honest = encode(&Body::PublicDeal(Rc::new(deal.broadcast)), &p).unwrap();
+    // Whatever still decodes goes through the whole verification.
+    let (mut decoded, mut accepted) = (0, 0);
+    for k in 0..1500 {
+        let mut bytes = honest.clone();
+        for _ in 0..1 + k % 4 {
+            let at = rng.gen_range(1..bytes.len());
+            bytes[at] = if k % 3 == 0 { rng.next_u32() as u8 } else { bytes[at] ^ (1 << rng.gen_range(0..8)) };
+        }
+        if bytes == honest {
+            continue; // the changes undid each other
+        }
+        if let Ok(Body::PublicDeal(b)) = decode(&bytes, &p) {
+            decoded += 1;
+            let mut part = ParticipantState::new(5, n, t, &ctx).unwrap();
+            part.receive_public_deal(&b);
+            accepted += usize::from(part.deal_verified());
+        }
+    }
+    assert!(decoded > 500, "{decoded} changed proofs still decoded");
+    assert_eq!(accepted, 0, "a changed proof was accepted");
+}

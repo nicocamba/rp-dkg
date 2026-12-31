@@ -23,6 +23,20 @@
 //!   other end ([`Delivery::authentic`]). Until then it can only carry a
 //!   greeting, and an incoming connection that proves nothing within
 //!   `auth_timeout` is closed.
+//! - **Who may knock** (change 27). An incoming connection from an address
+//!   that is not installed for any party with a lower index (the only ones
+//!   that dial this party) is closed at once (finding N13). The dialer
+//!   sends its preamble and a first packet that proves something: a tagged
+//!   `Hello`, or a `Ping` or sealed message that opens
+//!   ([`Delivery::vouched`]). Anything else closes the connection. A
+//!   connection that has not sent its first packet yet is *waiting*: at
+//!   most `max_waiting_per_ip` per address and `max_pending_total` in all;
+//!   when there is no room, the oldest waiting one of that address (or of
+//!   the address with most waiting ones) is closed. An honest
+//!   dialer's first packet arrives with the connection, so it is checked in
+//!   a few events, while connections held open without a proof are pushed
+//!   out (finding N14). At most `max_pending_per_peer` vouched but
+//!   unfinished connections per peer: a newer one replaces the oldest.
 //! - **Framing.** Every packet goes with its length (4 bytes, big endian).
 //!   A length of 0 or above the limit of the connection closes it before
 //!   anything is allocated.
@@ -32,7 +46,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
@@ -52,9 +66,13 @@ pub struct TcpConfig {
     pub addrs: Vec<SocketAddr>,
     pub time_unit: Duration,
     pub max_packet: usize,
-    /// Connections that have not proved who they are, per claimed peer and in all.
+    /// Connections whose first packet vouched for a peer but that have not
+    /// proved it yet (a greeting under way), per peer (change 27).
     pub max_pending_per_peer: usize,
+    /// Incoming connections that have not sent their first packet yet, in
+    /// all and per source address (change 27). When full, the oldest goes.
     pub max_pending_total: usize,
+    pub max_waiting_per_ip: usize,
     /// Time for a connection to prove who it is.
     pub auth_timeout: Duration,
     /// Time for a new connection to send its preamble.
@@ -63,10 +81,12 @@ pub struct TcpConfig {
     pub write_queue: usize,
     /// Pause between two attempts to dial a peer.
     pub redial_after: Duration,
-    /// Refuse a connection that claims party j from another IP address than
-    /// the one installed for j. A filter, not an authentication (an on-path
-    /// attacker can use any address): it stops a corrupt participant from
-    /// using up the connection slots of an honest one.
+    /// Refuse a connection from an IP address not installed for any party
+    /// that dials this one (change 27), and one that claims party j from
+    /// another address than j's. A filter, not an authentication (an on-path
+    /// attacker can use any address): it keeps strangers and corrupt
+    /// participants away from the connection slots of the others. If an
+    /// installed address is unspecified (0.0.0.0), nothing can be filtered.
     pub check_source_ip: bool,
 }
 
@@ -79,6 +99,7 @@ impl TcpConfig {
             max_packet: MAX_PACKET_BYTES,
             max_pending_per_peer: 2,
             max_pending_total: 2 * n,
+            max_waiting_per_ip: 8,
             auth_timeout: Duration::from_secs(10),
             preamble_timeout: Duration::from_secs(5),
             // More than everything a party keeps for one peer in a DKG.
@@ -100,8 +121,17 @@ pub struct RunReport {
     pub packets_sent: u64,
     pub packets_received: u64,
     pub connections_accepted: u64,
-    /// Refused at once: bad preamble, wrong index, too many pending.
+    /// Refused at once: bad preamble, wrong index, an address of nobody, a
+    /// first packet that proves nothing.
     pub connections_refused: u64,
+    /// Of those, from an address installed for no party that dials this one.
+    pub refused_address: u64,
+    /// Of those, whose first packet vouched for nobody (change 27).
+    pub refused_first_packet: u64,
+    /// Waiting connections closed to make room for a newer one (change 27).
+    pub evicted: u64,
+    /// Most connections open at once (each has a reader and a writer thread).
+    pub peak_connections: usize,
     /// Closed because they proved nothing in time, sent a bad length, or
     /// did not read what we wrote.
     pub connections_dropped: u64,
@@ -145,6 +175,11 @@ enum Event {
 struct Conn {
     /// The party it claims to come from (`None` until its preamble).
     peer: Option<usize>,
+    /// Accepted (not dialed), and the address it comes from.
+    incoming: bool,
+    ip: Option<IpAddr>,
+    /// Its first packet vouched for `peer` (change 27).
+    vouched: bool,
     authenticated: bool,
     opened: Instant,
     writer: SyncSender<Vec<u8>>,
@@ -369,30 +404,49 @@ impl Transport<'_> {
                 self.report.connections_accepted += 1;
                 self.accepted.remove(1);
                 let _ = self.accept_next.try_send(());
-                if self.pending() >= self.cfg.max_pending_total {
+                let ip = stream.peer_addr().ok().map(|a| a.ip().to_canonical());
+                // Only the parties with a lower index dial this one (change 27).
+                if !self.may_dial_me(ip) {
                     self.report.connections_refused += 1;
+                    self.report.refused_address += 1;
                     let _ = stream.shutdown(Shutdown::Both);
                     return;
                 }
-                self.open(stream, None);
+                // Room among the connections that have shown nothing yet: the
+                // oldest waiting one goes, not the newcomer (change 27).
+                if self.waiting(|c| c.ip == ip) >= self.cfg.max_waiting_per_ip {
+                    self.evict_oldest(|c| c.ip == ip);
+                }
+                if self.waiting(|_| true) >= self.cfg.max_pending_total {
+                    // Full: the address that holds most waiting connections
+                    // gives up its oldest, so a few addresses that flood
+                    // never push out those of the others.
+                    let mut count: HashMap<Option<IpAddr>, usize> = HashMap::new();
+                    for c in self.conns.values().filter(|c| c.incoming && !c.authenticated && !c.vouched) {
+                        *count.entry(c.ip).or_default() += 1;
+                    }
+                    let most = count.values().copied().max().unwrap_or(0);
+                    self.evict_oldest(|c| count.get(&c.ip) == Some(&most));
+                }
+                let id = self.open(stream, None);
+                if let Some(c) = self.conns.get_mut(&id) {
+                    c.ip = ip;
+                }
             }
             Event::Claim(id, claim) => {
                 let me = self.party.index();
-                let from_ip = self.conns.get(&id).and_then(|c| c.stream.peer_addr().ok()).map(|a| a.ip());
+                let from_ip = self.conns.get(&id).and_then(|c| c.ip);
                 let ok = claim.filter(|&j| j < me).filter(|&j| {
-                    let installed = self.cfg.addrs[j].ip();
+                    let installed = self.cfg.addrs[j].ip().to_canonical();
                     !self.cfg.check_source_ip || installed.is_unspecified() || from_ip == Some(installed)
                 });
-                let ok = ok.filter(|&j| {
-                    let pending = self.conns.values().filter(|c| c.peer == Some(j) && !c.authenticated).count();
-                    pending < self.cfg.max_pending_per_peer
-                });
+                // The reader goes on to the first packet by itself: it decides
+                // whether the connection stays ([`Transport::packet`]).
                 match (ok, self.conns.get_mut(&id)) {
-                    (Some(j), Some(c)) => {
-                        c.peer = Some(j);
-                        self.read_next(id);
-                    }
-                    _ => {
+                    (Some(j), Some(c)) => c.peer = Some(j),
+                    // Already closed (pushed out while it said nothing).
+                    (_, None) => {}
+                    (None, Some(_)) => {
                         self.report.connections_refused += 1;
                         self.close(id);
                     }
@@ -406,13 +460,15 @@ impl Transport<'_> {
                 }
                 let id = self.open(stream, Some(j));
                 self.dialed[j] = Some(id);
-                // Prove who we are (channel), and greet if a greeting is under
-                // way (no channel yet, or the peer did not answer on it).
-                if let Some(ping) = self.party.ping(j) {
-                    self.write(id, ping);
-                }
+                // Greet if a greeting is under way (no channel yet, or the peer
+                // did not answer on it), and prove who we are (channel). The
+                // Hello goes first (change 27): the first packet must vouch for
+                // us, and a Ping on a channel the peer lost would not.
                 if let Some(hello) = self.party.pending_hello(j) {
                     self.write(id, hello);
+                }
+                if let Some(ping) = self.party.ping(j) {
+                    self.write(id, ping);
                 }
             }
             Event::DialFailed(j) => self.dialing[j] = false,
@@ -425,8 +481,35 @@ impl Transport<'_> {
         }
     }
 
-    fn pending(&self) -> usize {
-        self.conns.values().filter(|c| !c.authenticated).count()
+    /// Incoming connections that match `which` and have not vouched for
+    /// anybody yet (most have not sent their first packet).
+    fn waiting(&self, which: impl Fn(&Conn) -> bool) -> usize {
+        self.conns.values().filter(|c| c.incoming && !c.authenticated && !c.vouched && which(c)).count()
+    }
+
+    /// Closes the oldest waiting connection that matches `which`.
+    fn evict_oldest(&mut self, which: impl Fn(&Conn) -> bool) {
+        let oldest = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.incoming && !c.authenticated && !c.vouched && which(c))
+            .min_by_key(|(id, c)| (c.opened, **id))
+            .map(|(&id, _)| id);
+        if let Some(id) = oldest {
+            self.report.evicted += 1;
+            self.close(id);
+        }
+    }
+
+    /// Whether a connection from `ip` may be a party that dials this one:
+    /// one with a lower index, at its installed address (change 27).
+    fn may_dial_me(&self, ip: Option<IpAddr>) -> bool {
+        if !self.cfg.check_source_ip {
+            return true;
+        }
+        let me = self.party.index();
+        let mut installed = self.cfg.addrs[..me].iter().map(|a| a.ip().to_canonical());
+        installed.any(|x| x.is_unspecified() || Some(x) == ip)
     }
 
     /// Lets the reader of a connection read one more packet. How long it
@@ -454,7 +537,7 @@ impl Transport<'_> {
             spawn_reader(
                 id,
                 r,
-                dialed_to.is_none(),
+                dialed_to.is_none().then_some(MAX_GREETING_BYTES.min(self.cfg.max_packet)),
                 self.cfg.preamble_timeout,
                 credits,
                 Arc::clone(&self.queued),
@@ -464,9 +547,21 @@ impl Transport<'_> {
         }
         self.conns.insert(
             id,
-            Conn { peer: dialed_to, authenticated: false, opened: Instant::now(), writer: wtx, credit, stream },
+            Conn {
+                peer: dialed_to,
+                incoming: dialed_to.is_none(),
+                ip: None,
+                vouched: false,
+                authenticated: false,
+                opened: Instant::now(),
+                writer: wtx,
+                credit,
+                stream,
+            },
         );
-        // An incoming connection has to say who it is first.
+        self.report.peak_connections = self.report.peak_connections.max(self.conns.len());
+        // An incoming connection says who it is and sends its first packet
+        // before it gets a credit.
         if dialed_to.is_some() {
             self.read_next(id);
         }
@@ -510,7 +605,54 @@ impl Transport<'_> {
         self.report.bytes_received += bytes.len() as u64 + 4;
         self.report.packets_received += 1;
         let now = self.now();
-        let Delivery { authentic, out } = self.party.on_packet(peer, &bytes, now);
+        let first = self.conns.get(&id).is_some_and(|c| c.incoming && !c.authenticated && !c.vouched);
+        let Delivery { authentic, vouched, out } = self.party.on_packet(peer, &bytes, now);
+        if first {
+            if !vouched {
+                // A new connection that proves nothing with its first packet
+                // (change 27): a forged Hello, junk, a Ping nobody can open.
+                self.report.connections_refused += 1;
+                self.report.refused_first_packet += 1;
+                self.close(id);
+                return;
+            }
+            if let Some(c) = self.conns.get_mut(&id) {
+                c.vouched = true;
+            }
+            // At most `max_pending_per_peer` unfinished vouched connections
+            // per peer (a copy of a tagged Hello is vouched too). The oldest
+            // go, by when they were accepted: the readers of two connections
+            // may deliver their first packets in any order, so it may be
+            // this one. An authentic one is no unfinished greeting.
+            if !authentic {
+                let mut pending: Vec<(Instant, u64)> = self
+                    .conns
+                    .iter()
+                    .filter(|(_, c)| c.incoming && c.vouched && !c.authenticated && c.peer == Some(peer))
+                    .map(|(&k, c)| (c.opened, k))
+                    .collect();
+                pending.sort();
+                while pending.len() > self.cfg.max_pending_per_peer.max(1) {
+                    let (_, k) = pending.remove(0);
+                    self.report.evicted += 1;
+                    self.close(k);
+                }
+                if !self.conns.contains_key(&id) {
+                    self.route_all(out.into_iter().filter(|o| o.route != Route::Reply).collect());
+                    return;
+                }
+            }
+        }
+        // Of two authentic connections of the peer, the one accepted last is
+        // kept, whichever reader delivered first: an older one that proves
+        // itself later is stale (the peer has moved on to the newer one).
+        let age = |k: u64| self.conns.get(&k).map(|c| (c.opened, k));
+        let stale = authentic && self.active[peer].is_some_and(|cur| cur != id && age(cur) > age(id));
+        if stale {
+            self.close(id);
+            self.route_all(out.into_iter().filter(|o| o.route != Route::Reply).collect());
+            return;
+        }
         let newly = authentic && self.active[peer] != Some(id);
         if newly {
             // This connection is the peer's from now on.
@@ -533,7 +675,7 @@ impl Transport<'_> {
             if let Some(ping) = self.party.ping(peer) {
                 self.write(id, ping);
             }
-            for b in self.party.resend(peer) {
+            for b in self.party.resend_on_new_connection(peer, now) {
                 self.write(id, b);
             }
         }
@@ -565,24 +707,40 @@ impl Transport<'_> {
     }
 }
 
+/// `incoming`: for an accepted connection, the most its first packet may
+/// measure. It reads the preamble and then the first packet without
+/// waiting for a credit (change 27): that packet decides whether the
+/// connection stays, and it should be checked as soon as it arrives.
 fn spawn_reader(
     id: u64,
     mut r: TcpStream,
-    incoming: bool,
+    incoming: Option<usize>,
     preamble_timeout: Duration,
     credits: Receiver<usize>,
     queued: Arc<Queued>,
     tx: Sender<Event>,
 ) {
     thread::spawn(move || {
-        if incoming {
+        if let Some(first_max) = incoming {
             let _ = r.set_read_timeout(Some(preamble_timeout));
             let claim = read_preamble(&mut r).ok();
-            let _ = r.set_read_timeout(None);
             let failed = claim.is_none();
             if tx.send(Event::Claim(id, claim)).is_err() || failed {
                 return;
             }
+            match read_frame(&mut r, first_max) {
+                Ok(bytes) => {
+                    queued.add(bytes.len());
+                    if tx.send(Event::Packet(id, bytes)).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send(Event::Closed(id));
+                    return;
+                }
+            }
+            let _ = r.set_read_timeout(None);
         }
         // One packet per credit; no more credits when the boss closes it.
         for max in credits {

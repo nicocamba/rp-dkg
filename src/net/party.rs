@@ -13,8 +13,15 @@
 //!   old one only when the greeting completes (so a forged `Hello` cannot
 //!   cut a pair off). At most [`Limits::pending_responders`] half-open
 //!   greetings per peer, and at most one `Answer` per peer every
-//!   [`Limits::hello_interval`]: the HQC work a stranger can cause is
-//!   bounded.
+//!   [`Limits::hello_interval`].
+//! - **Tagged greetings** (change 27). `Hello` and `Answer` carry a tag
+//!   made with the pair key ([`PairKeys`]), over the packet, the session,
+//!   the DKG number and both indices ([`GreetingStep`]); the tag is checked
+//!   before anything else. A copy of a `Hello` under way gets the same
+//!   `Answer`; a recording of one whose greeting is over is dropped. A forged
+//!   one costs one MAC and changes nothing: it cannot use up the turn of
+//!   the party it claims to be (finding N14), nor make the initiator open
+//!   HQC ciphertexts (N16). Only the two parties of a pair can tag.
 //! - **Checking the channel** (change 25). A channel kept from an earlier
 //!   DKG may be dead: the peer restarted and lost its keys. So in every DKG
 //!   a channel is used only once it is *confirmed*: a `Ping` or a message
@@ -37,7 +44,15 @@
 //! - **Authenticity of a connection.** [`Delivery::authentic`] says whether
 //!   the packet just read proves who sent it (a sealed message or a `Ping`
 //!   that opens, or a greeting step that completes). The transport only
-//!   trusts a connection after that.
+//!   trusts a connection after that. [`Delivery::vouched`] is weaker: the
+//!   packet comes from someone holding the keys of the pair (it may be a
+//!   copy); the transport closes a new connection whose first packet is not
+//!   vouched (change 27).
+//! - **Sending again** (change 27). A new authenticated connection gets
+//!   everything sealed for that peer in this DKG, but at most once every
+//!   [`Limits::resend_interval`]: a corrupt peer that reconnects in a loop
+//!   gets one `Ping` per connection, and the rest when the interval ends
+//!   (finding N18). Nothing is dropped, only delayed.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -47,8 +62,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::packet::{Packet, body_kind};
+use crate::channel::pairkey::MAC_BYTES;
 use crate::channel::{ChannelError, Initiator};
-use crate::channel::{Identity, PublicKey, Responder, SecureChannel};
+use crate::channel::{Identity, PairKeys, PublicKey, Responder, SecureChannel};
 use crate::primitives::field::{F, random_element};
 use crate::protocol::agreement::{Message, Timer, Timing};
 use crate::protocol::avss::deal::{AvssSessionContext, ProximityMode, run_deal};
@@ -69,11 +85,15 @@ pub struct Limits {
     /// A greeting or a `Ping` without answer: greet again after this time.
     /// It must be longer than the round trip of the network.
     pub handshake_retry: u64,
+    /// Least time between two complete sendings again to the same peer on
+    /// a new connection (change 27). An honest peer does not reconnect
+    /// faster than it redials, so it never waits for it.
+    pub resend_interval: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { hello_interval: 500, pending_responders: 2, handshake_retry: 1000 }
+        Limits { hello_interval: 500, pending_responders: 2, handshake_retry: 1000, resend_interval: 1000 }
     }
 }
 
@@ -120,6 +140,11 @@ pub struct Outgoing {
 pub struct Delivery {
     /// The packet proved who sent it.
     pub authentic: bool,
+    /// The packet comes from someone with the keys of the pair: it is
+    /// authentic, or a `Hello` or `Answer` with a valid tag (change 27).
+    /// A copy of a tagged step is vouched too, so this does not make a
+    /// connection trusted; it only lets a new connection stay.
+    pub vouched: bool,
     pub out: Vec<Outgoing>,
 }
 
@@ -132,6 +157,12 @@ pub struct Refusals {
     pub wrong_role: usize,
     /// A `Hello` too soon after the last `Answer` to that peer.
     pub hello_rate: usize,
+    /// A `Hello` or `Answer` whose tag is not the one of the pair key
+    /// (change 27): dropped before any HQC work.
+    pub bad_tag: usize,
+    /// A tagged `Hello` already answered and no longer under way: a
+    /// recording played back (change 27).
+    pub replayed_hello: usize,
     /// An `Answer` or `Finish` that does not complete any greeting.
     pub bad_confirmation: usize,
     /// A sealed message that does not open (changed, or another key).
@@ -222,11 +253,69 @@ struct Peer {
     tried_at: u64,
     responders: VecDeque<HalfOpen>,
     last_answer: Option<u64>,
+    /// SHA-256 of the last [`ANSWERED_KEPT`] `Hello`s answered in this DKG.
+    answered: VecDeque<[u8; 32]>,
     /// Messages produced before the channel was confirmed.
     waiting: Vec<Unsealed>,
     /// The packets sealed with `channel` in this DKG that the peer may still
     /// need (of the retransmissions, one copy).
     sent: Vec<SealedPacket>,
+    /// When `sent` last went out again on a new connection, and when it is
+    /// due again (a new connection came sooner than the interval).
+    resent_at: Option<u64>,
+    resend_due: Option<u64>,
+}
+
+/// How many answered `Hello`s a party remembers per peer and DKG, to drop
+/// recordings of them (32 bytes each). The true peer makes a new `Hello`
+/// only when a greeting fails, a few times per DKG at most; a recording of
+/// an older one still gets one answer, once.
+pub const ANSWERED_KEPT: usize = 8;
+
+/// The context a greeting step is tagged in (change 27): the session, the
+/// number of the DKG, the sender and the receiver, and for an `Answer` the
+/// SHA-256 of the `Hello` it answers. A tag made for another session, DKG,
+/// pair, direction or `Hello` does not verify. Public so that tests can
+/// play a peer whose pair key was stolen.
+#[derive(Clone, Copy, Debug)]
+pub struct GreetingStep<'a> {
+    pub session: [u8; SESSION_BYTES],
+    pub number: u64,
+    pub from: usize,
+    pub to: usize,
+    pub answers: &'a [u8],
+}
+
+impl GreetingStep<'_> {
+    fn context(&self) -> [u8; 24] {
+        let mut c = [0u8; 24];
+        c[..8].copy_from_slice(&self.number.to_le_bytes());
+        c[8..16].copy_from_slice(&(self.from as u64).to_le_bytes());
+        c[16..].copy_from_slice(&(self.to as u64).to_le_bytes());
+        c
+    }
+
+    /// The other end, for the keys of `keys`.
+    fn peer(&self, keys: &PairKeys) -> usize {
+        if keys.me() == self.from { self.to } else { self.from }
+    }
+
+    /// Writes the tag of an encoded `Hello` or `Answer` in its last bytes.
+    pub fn sign(&self, keys: &PairKeys, packet: &mut [u8]) {
+        let context = self.context();
+        let parts = [&self.session[..], &context[..], Packet::tagged_part(packet), self.answers];
+        let tag = keys.tag(self.peer(keys), &parts).expect("a pair key with every peer (checked in Party::new)");
+        let end = packet.len() - MAC_BYTES;
+        packet[end..].copy_from_slice(&tag);
+    }
+
+    /// Whether the last bytes of `packet` are its tag. Constant time.
+    pub fn verify(&self, keys: &PairKeys, packet: &[u8]) -> bool {
+        let context = self.context();
+        let parts = [&self.session[..], &context[..], Packet::tagged_part(packet), self.answers];
+        let tag = &packet[packet.len().saturating_sub(MAC_BYTES)..];
+        keys.verify(self.peer(keys), &parts, tag)
+    }
 }
 
 /// A party of the DKG on a real network.
@@ -235,6 +324,7 @@ pub struct Party {
     node: Node,
     identity: Identity,
     keys: Vec<PublicKey>,
+    pair_keys: PairKeys,
     session: [u8; SESSION_BYTES],
     peers: Vec<Peer>,
     timers: Vec<(u64, Timer)>,
@@ -261,13 +351,23 @@ const PING_DOMAIN: &[u8] = b"ping";
 
 impl Party {
     /// `keys[j]`: the long-term public key of party j (installed before
-    /// launch); `identity`: this party's own pair; `seed`: its randomness.
-    pub fn new(cfg: PartyConfig, identity: Identity, keys: Vec<PublicKey>, seed: [u8; 32]) -> crate::Result<Self> {
+    /// launch); `identity`: this party's own pair; `pair_keys`: its key with
+    /// every other party (installed too, change 27); `seed`: its randomness.
+    pub fn new(
+        cfg: PartyConfig,
+        identity: Identity,
+        keys: Vec<PublicKey>,
+        pair_keys: PairKeys,
+        seed: [u8; 32],
+    ) -> crate::Result<Self> {
         if keys.len() != cfg.n || cfg.me >= cfg.n {
             return Err(crate::Error::InvalidArgument("one public key per party, and me < n"));
         }
         if keys[cfg.me] != identity.public_key() {
             return Err(crate::Error::InvalidArgument("the identity is not the one of party me"));
+        }
+        if pair_keys.me() != cfg.me || pair_keys.n() != cfg.n || !pair_keys.is_complete() {
+            return Err(crate::Error::InvalidArgument("a pair key with every other party, for party me"));
         }
         let node = Node::new(cfg.me, cfg.n, cfg.t).with_broadcast(cfg.broadcast).with_consensus(cfg.timing)?;
         let session = crate::wire::header::session_of(&cfg.session_id);
@@ -276,6 +376,7 @@ impl Party {
             node,
             identity,
             keys,
+            pair_keys,
             session,
             peers,
             timers: Vec::new(),
@@ -350,12 +451,19 @@ impl Party {
     fn greet(&mut self, j: usize, out: &mut Vec<Outgoing>) {
         if self.peers[j].initiator.is_none() {
             let (init, hello) = Initiator::start(&self.identity, self.cfg.me, j, &self.keys[j], &mut self.rng);
+            let mut bytes = Packet::Hello { hello: Box::new(hello), mac: [0; MAC_BYTES] }.to_bytes();
+            self.step(self.cfg.me, j, &[]).sign(&self.pair_keys, &mut bytes);
             self.peers[j].initiator = Some(init);
-            self.peers[j].hello = Packet::Hello(Box::new(hello)).to_bytes();
+            self.peers[j].hello = bytes;
         }
         let peer = &mut self.peers[j];
         peer.tried_at = self.now;
         out.push(Outgoing { to: j, bytes: peer.hello.clone(), route: Route::Dialed });
+    }
+
+    /// The context of a greeting step of this DKG from `from` to `to`.
+    fn step<'a>(&self, from: usize, to: usize, answers: &'a [u8]) -> GreetingStep<'a> {
+        GreetingStep { session: self.session, number: self.cfg.number, from, to, answers }
     }
 
     fn push_ping(&mut self, j: usize, route: Route, out: &mut Vec<Outgoing>) {
@@ -380,9 +488,20 @@ impl Party {
             let peer = &self.peers[j];
             if !peer.confirmed && self.now >= peer.tried_at + self.cfg.limits.handshake_retry {
                 // The peer may have come up late (the Ping will do) or have
-                // lost its keys (then only a greeting helps).
+                // lost its keys (then only a greeting helps). The Ping goes
+                // first: if the old channel is still good, the peer confirms
+                // it before it answers the Hello, and no greeting is redone.
+                // (On a new connection the transport writes the Hello first:
+                // the first packet must vouch for this party.)
                 self.push_ping(j, Route::Dialed, &mut out);
                 self.greet(j, &mut out);
+            }
+        }
+        for j in 0..self.cfg.n {
+            if self.peers[j].resend_due.is_some_and(|at| at <= self.now) {
+                self.peers[j].resend_due = None;
+                self.peers[j].resent_at = Some(self.now);
+                out.extend(self.resend(j).into_iter().map(|bytes| Outgoing { to: j, bytes, route: Route::Active }));
             }
         }
         while let Some(k) =
@@ -400,7 +519,8 @@ impl Party {
         let retry = (self.cfg.me + 1..self.cfg.n)
             .filter(|&j| !self.peers[j].confirmed)
             .map(|j| self.peers[j].tried_at + self.cfg.limits.handshake_retry);
-        self.timers.iter().map(|&(at, _)| at).chain(retry).min()
+        let resend = self.peers.iter().filter_map(|p| p.resend_due);
+        self.timers.iter().map(|&(at, _)| at).chain(retry).chain(resend).min()
     }
 
     /// A packet from a connection that claims to come from `from`.
@@ -420,38 +540,61 @@ impl Party {
         };
         let me = self.cfg.me;
         match packet {
-            Packet::Hello(hello) => {
+            Packet::Hello { hello, .. } => {
                 // Only a lower index greets this party.
                 if from > me {
                     self.refused.wrong_role += 1;
                     return d;
                 }
+                // The tag first (change 27): without the pair key nothing
+                // else happens, not even the turn of the peer is used.
+                if !self.step(from, me, &[]).verify(&self.pair_keys, bytes) {
+                    self.refused.bad_tag += 1;
+                    return d;
+                }
+                // A copy (the Answer was lost, or takes longer than the retry
+                // time) gets the same Answer, with no HQC work. It must not
+                // start another greeting: the new one would push out the one
+                // the peer is about to finish.
+                let id: [u8; 32] = Sha256::digest(bytes).into();
+                if let Some(h) = self.peers[from].responders.iter().find(|h| h.hello == id) {
+                    d.vouched = true;
+                    d.out.push(Outgoing { to: from, bytes: h.answer.clone(), route: Route::Reply });
+                    return d;
+                }
+                // A Hello already answered whose greeting is over (finished,
+                // or replaced by a newer Hello): the true peer never sends it
+                // again, so it is a recording played back. Dropped for free,
+                // so a recording cannot use up the turn of the peer.
+                if self.peers[from].answered.contains(&id) {
+                    self.refused.replayed_hello += 1;
+                    return d;
+                }
+                d.vouched = true;
+                // A new Hello can only come from the peer itself (it has the
+                // key): the limit bounds what a corrupt peer can cost.
                 let interval = self.cfg.limits.hello_interval;
-                let peer = &mut self.peers[from];
-                if peer.last_answer.is_some_and(|at| self.now < at + interval) {
+                if self.peers[from].last_answer.is_some_and(|at| self.now < at + interval) {
                     self.refused.hello_rate += 1;
                     return d;
                 }
-                peer.last_answer = Some(self.now);
-                // A copy (the Answer was lost, or takes longer than the retry
-                // time) must not start another greeting: the new one would
-                // push out the one the peer is about to finish.
-                let id: [u8; 32] = Sha256::digest(bytes).into();
-                let answer = if let Some(h) = peer.responders.iter().find(|h| h.hello == id) {
-                    h.answer.clone()
-                } else {
-                    let (responder, answer) =
-                        Responder::answer(&self.identity, me, from, &self.keys[from], &hello, &mut self.rng);
-                    let answer = Packet::Answer(Box::new(answer)).to_bytes();
-                    if peer.responders.len() >= self.cfg.limits.pending_responders.max(1) {
-                        peer.responders.pop_front();
-                    }
-                    peer.responders.push_back(HalfOpen { responder, hello: id, answer: answer.clone() });
-                    answer
-                };
+                self.peers[from].last_answer = Some(self.now);
+                let (responder, answer) =
+                    Responder::answer(&self.identity, me, from, &self.keys[from], &hello, &mut self.rng);
+                let mut answer = Packet::Answer { answer: Box::new(answer), mac: [0; MAC_BYTES] }.to_bytes();
+                self.step(me, from, &id).sign(&self.pair_keys, &mut answer);
+                let peer = &mut self.peers[from];
+                if peer.responders.len() >= self.cfg.limits.pending_responders.max(1) {
+                    peer.responders.pop_front();
+                }
+                if peer.answered.len() >= ANSWERED_KEPT {
+                    peer.answered.pop_front();
+                }
+                peer.answered.push_back(id);
+                peer.responders.push_back(HalfOpen { responder, hello: id, answer: answer.clone() });
                 d.out.push(Outgoing { to: from, bytes: answer, route: Route::Reply });
             }
-            Packet::Answer(answer) => {
+            Packet::Answer { answer, .. } => {
                 if from < me {
                     self.refused.wrong_role += 1;
                     return d;
@@ -460,6 +603,13 @@ impl Party {
                     self.refused.bad_confirmation += 1;
                     return d;
                 };
+                // The tag before the two decapsulations (change 27, N16).
+                let hello_id: [u8; 32] = Sha256::digest(&self.peers[from].hello).into();
+                if !self.step(from, me, &hello_id).verify(&self.pair_keys, bytes) {
+                    self.refused.bad_tag += 1;
+                    return d;
+                }
+                d.vouched = true;
                 match init.finish(&self.identity, &answer) {
                     Ok((channel, finish)) => {
                         self.peers[from].initiator = None;
@@ -471,7 +621,16 @@ impl Party {
                         });
                         self.install(from, channel, &mut d.out);
                     }
-                    Err(_) => self.refused.bad_confirmation += 1,
+                    Err(_) => {
+                        // A tagged Answer that does not complete the greeting
+                        // comes from the peer itself (or a thief of the pair
+                        // key), never from the network. Its greeting is
+                        // dropped: the next try greets with a new Hello, so
+                        // it costs two decapsulations per try at most, not
+                        // per packet (change 27).
+                        self.refused.bad_confirmation += 1;
+                        self.peers[from].initiator = None;
+                    }
                 }
             }
             Packet::Finish(finish) => {
@@ -514,6 +673,7 @@ impl Party {
                 d.authentic = self.receive_sealed(from, packet, &mut d.out);
             }
         }
+        d.vouched |= d.authentic;
         d
     }
 
@@ -673,6 +833,28 @@ impl Party {
     /// on a new connection. The receiver drops what it already has.
     pub fn resend(&self, j: usize) -> Vec<Vec<u8>> {
         self.peers.get(j).map(|p| p.sent.iter().map(|s| s.bytes.clone()).collect()).unwrap_or_default()
+    }
+
+    /// What to send again to `j`, which has just proved a new connection
+    /// (change 27): everything, unless it already got everything less than
+    /// [`Limits::resend_interval`] ago. Then it gets it when the interval
+    /// ends ([`Party::poll`]), on the connection it has by then: a peer that
+    /// reconnects in a loop is not sent the whole DKG each time.
+    pub fn resend_on_new_connection(&mut self, j: usize, now: u64) -> Vec<Vec<u8>> {
+        self.now = self.now.max(now);
+        let interval = self.cfg.limits.resend_interval;
+        let Some(peer) = self.peers.get_mut(j) else { return Vec::new() };
+        match peer.resent_at {
+            Some(at) if self.now < at + interval => {
+                peer.resend_due = Some(at + interval);
+                Vec::new()
+            }
+            _ => {
+                peer.resent_at = Some(self.now);
+                peer.resend_due = None;
+                self.resend(j)
+            }
+        }
     }
 
     // ----- Queries -----

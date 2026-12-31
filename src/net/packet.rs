@@ -8,16 +8,22 @@
 //!
 //! | Tag | Packet | Content |
 //! |-----|--------|---------|
-//! | 1 | `Hello` | ephemeral public key, c1 |
-//! | 2 | `Answer` | c2, c3, confirmation (16) |
+//! | 1 | `Hello` | ephemeral public key, c1, tag (16) |
+//! | 2 | `Answer` | c2, c3, confirmation (16), tag (16) |
 //! | 3 | `Finish` | confirmation (16) |
 //! | 4 | `Sealed` | instance (2, in clear but authenticated), counter (8), ciphertext + tag |
 //! | 5 | `Ping` | counter (8), tag (16): an empty sealed message |
 //!
 //! `Ping` proves on a new connection who is at the other end: only the
 //! owner of the channel can seal it.
+//!
+//! The tag of `Hello` and `Answer` (change 27) is an HMAC with the pair key
+//! of the two parties ([`crate::channel::pairkey`]) over everything before
+//! it, the session and both indices: the party checks it before any HQC
+//! work, so a forged greeting step costs it one MAC.
 
 use crate::channel::kem::{CIPHERTEXT_BYTES, Ciphertext, PUBLIC_KEY_BYTES, PublicKey};
+use crate::channel::pairkey::MAC_BYTES;
 use crate::channel::session::TAG_BYTES;
 use crate::channel::{Answer, Finish, Hello, SealedMessage};
 use crate::wire::Header;
@@ -29,9 +35,9 @@ use crate::wire::{Body, header::SESSION_BYTES};
 /// Deal in FRI mode for n = 16, is far below (tests/security/net).
 pub const MAX_PACKET_BYTES: usize = 1 << 20;
 
-/// Largest packet of a greeting, the `Answer` (8 883 bytes): all that a
-/// connection may send until it proves whose it is (change 25).
-pub const MAX_GREETING_BYTES: usize = 1 + Answer::BYTES;
+/// Largest packet of a greeting, the `Answer` with its tag (8 899 bytes):
+/// all that a connection may send until it proves whose it is (change 25).
+pub const MAX_GREETING_BYTES: usize = 1 + Answer::BYTES + MAC_BYTES;
 
 const TAG_HELLO: u8 = 1;
 const TAG_ANSWER: u8 = 2;
@@ -47,8 +53,15 @@ const COUNTER_BYTES: usize = 8;
 /// a few dozen bytes of stack, not 9 KB (small stacks of embedded targets).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Packet {
-    Hello(Box<Hello>),
-    Answer(Box<Answer>),
+    /// `mac`: the tag of everything before it ([`Packet::tagged_part`]).
+    Hello {
+        hello: Box<Hello>,
+        mac: [u8; MAC_BYTES],
+    },
+    Answer {
+        answer: Box<Answer>,
+        mac: [u8; MAC_BYTES],
+    },
     Finish(Finish),
     /// A protocol message sealed with the channel. `instance`: the AVSS
     /// (`None` for the consensus).
@@ -78,8 +91,8 @@ impl Packet {
     /// Name of the packet type (statistics, traffic study).
     pub fn kind(&self) -> &'static str {
         match self {
-            Packet::Hello(_) => "Hello",
-            Packet::Answer(_) => "Answer",
+            Packet::Hello { .. } => "Hello",
+            Packet::Answer { .. } => "Answer",
             Packet::Finish(_) => "Finish",
             Packet::Sealed { .. } => "Sealed",
             Packet::Ping(_) => "Ping",
@@ -89,16 +102,18 @@ impl Packet {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
-            Packet::Hello(h) => {
+            Packet::Hello { hello: h, mac } => {
                 out.push(TAG_HELLO);
                 out.extend(h.ephemeral.to_bytes());
                 out.extend(h.c1.to_bytes());
+                out.extend(mac);
             }
-            Packet::Answer(a) => {
+            Packet::Answer { answer: a, mac } => {
                 out.push(TAG_ANSWER);
                 out.extend(a.c2.to_bytes());
                 out.extend(a.c3.to_bytes());
                 out.extend(a.confirm);
+                out.extend(mac);
             }
             Packet::Finish(f) => {
                 out.push(TAG_FINISH);
@@ -129,22 +144,30 @@ impl Packet {
         let (&tag, rest) = bytes.split_first().ok_or(PacketError::Empty)?;
         match tag {
             TAG_HELLO => {
-                exact(rest, PUBLIC_KEY_BYTES + CIPHERTEXT_BYTES)?;
-                let (pk, c1) = rest.split_at(PUBLIC_KEY_BYTES);
-                Ok(Packet::Hello(Box::new(Hello {
-                    ephemeral: PublicKey::from_bytes(pk).map_err(|_| PacketError::BadKey)?,
-                    c1: ciphertext(c1)?,
-                })))
+                exact(rest, PUBLIC_KEY_BYTES + CIPHERTEXT_BYTES + MAC_BYTES)?;
+                let (pk, rest) = rest.split_at(PUBLIC_KEY_BYTES);
+                let (c1, mac) = rest.split_at(CIPHERTEXT_BYTES);
+                Ok(Packet::Hello {
+                    hello: Box::new(Hello {
+                        ephemeral: PublicKey::from_bytes(pk).map_err(|_| PacketError::BadKey)?,
+                        c1: ciphertext(c1)?,
+                    }),
+                    mac: mac.try_into().map_err(|_| PacketError::WrongLength)?,
+                })
             }
             TAG_ANSWER => {
-                exact(rest, 2 * CIPHERTEXT_BYTES + CONFIRM_BYTES)?;
+                exact(rest, 2 * CIPHERTEXT_BYTES + CONFIRM_BYTES + MAC_BYTES)?;
                 let (c2, rest) = rest.split_at(CIPHERTEXT_BYTES);
-                let (c3, confirm) = rest.split_at(CIPHERTEXT_BYTES);
-                Ok(Packet::Answer(Box::new(Answer {
-                    c2: ciphertext(c2)?,
-                    c3: ciphertext(c3)?,
-                    confirm: confirm.try_into().map_err(|_| PacketError::WrongLength)?,
-                })))
+                let (c3, rest) = rest.split_at(CIPHERTEXT_BYTES);
+                let (confirm, mac) = rest.split_at(CONFIRM_BYTES);
+                Ok(Packet::Answer {
+                    answer: Box::new(Answer {
+                        c2: ciphertext(c2)?,
+                        c3: ciphertext(c3)?,
+                        confirm: confirm.try_into().map_err(|_| PacketError::WrongLength)?,
+                    }),
+                    mac: mac.try_into().map_err(|_| PacketError::WrongLength)?,
+                })
             }
             TAG_FINISH => {
                 exact(rest, CONFIRM_BYTES)?;
@@ -165,6 +188,14 @@ impl Packet {
             }
             other => Err(PacketError::UnknownTag(other)),
         }
+    }
+}
+
+impl Packet {
+    /// The part of an encoded `Hello` or `Answer` that its tag covers:
+    /// everything but the tag itself (the last [`MAC_BYTES`]).
+    pub fn tagged_part(bytes: &[u8]) -> &[u8] {
+        &bytes[..bytes.len().saturating_sub(MAC_BYTES)]
     }
 }
 

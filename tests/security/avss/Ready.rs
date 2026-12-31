@@ -60,3 +60,27 @@ fn readies_from_out_of_range_senders_are_ignored() {
     }
     assert!(p.receive_ready(T), "the (t+1)-th real Ready triggers its own");
 }
+
+/// Covers: AV-READY.FLOOD.
+#[test]
+fn repeated_messages_do_not_cost_a_share_attempt_each() {
+    use dkg_avss::protocol::node::Node;
+    use dkg_avss::wire::Body;
+    // P_1 in the AVSS of P_6, before the Deal. Each new Ready may complete
+    // the share, so each one is a try; the same Ready again, or a broadcast
+    // Echo repeated, changes nothing and must not be one (in FRI mode a
+    // failed try is a decoding of all of V: 0.6 s with n = 512).
+    let mut node = Node::new(0, N, T);
+    let ctx = AvssSessionContext { session_id: b"flood".to_vec(), dealer_index: 5, proximity: ProximityMode::Fri };
+    node.open_instance(&ctx).unwrap();
+    for from in 1..=2 * T + 1 {
+        node.receive(from, Some(5), Body::Ready);
+    }
+    let tries = node.share_attempts(5);
+    assert!((1..=2 * T + 1).contains(&tries), "{tries} tries for 2t+1 new Ready");
+    for _ in 0..1000 {
+        node.receive(1, Some(5), Body::Ready);
+        node.receive(2, Some(5), Body::BcEcho([9; 32]));
+    }
+    assert_eq!(node.share_attempts(5), tries, "a repeated message is not a new try");
+}
