@@ -22,7 +22,7 @@ use super::deal::{
 use crate::error::{Error, Result};
 use crate::primitives::domain::Domain;
 use crate::primitives::field::F;
-use crate::primitives::fri_bivariate::fri_verify;
+use crate::primitives::fri_bivariate::{fri_supports, fri_verify};
 use crate::primitives::hygiene::secret_type;
 use crate::primitives::merkle::{Commitment, LeafPosition, MerklePath, MerkleTree, commit, hash_element, verify_path};
 use crate::primitives::polynomial::Poly;
@@ -209,7 +209,8 @@ pub struct ParticipantState {
 }
 
 impl ParticipantState {
-    /// `init_participant` of the C++ code. Requires n >= min_participants(t, mode) and n a power of 2.
+    /// `init_participant` of the C++ code. Requires n >= min_participants(t, mode)
+    /// and, in FRI mode only, n and t+1 powers of 2 (change 29).
     pub fn new(my_index: usize, n: usize, threshold: usize, ctx: &AvssSessionContext) -> Result<Self> {
         if my_index >= n {
             return Err(Error::InvalidArgument("Participant error: index is out of range."));
@@ -219,6 +220,9 @@ impl ParticipantState {
                 ProximityMode::Exact => "Participant error: GetShare needs n >= 3t+1.",
                 ProximityMode::Fri => "Participant error: robust GetShare with the FRI needs n >= 4t+1.",
             }));
+        }
+        if ctx.proximity == ProximityMode::Fri && !fri_supports(n, threshold + 1) {
+            return Err(Error::InvalidArgument("Participant error: FRI mode needs n and t+1 to be powers of two."));
         }
         Ok(ParticipantState {
             my_index,

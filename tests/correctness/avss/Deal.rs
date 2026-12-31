@@ -7,9 +7,16 @@ use dkg_avss::protocol::avss::deal::{FRI_MIN_PARTICIPANTS, ProximityMode, Proxim
 
 #[test]
 fn default_mode() {
-    assert_eq!(default_proximity_mode(16), ProximityMode::Exact);
-    assert_eq!(default_proximity_mode(256), ProximityMode::Exact);
-    assert_eq!(default_proximity_mode(FRI_MIN_PARTICIPANTS), ProximityMode::Fri);
+    for (n, t) in [(16, 3), (14, 4), (512, 127), (2048, 511)] {
+        assert_eq!(default_proximity_mode(n, t), ProximityMode::Exact, "n = {n}");
+    }
+    assert_eq!(FRI_MIN_PARTICIPANTS, 4096, "measured in change 29");
+    assert_eq!(default_proximity_mode(4096, 1023), ProximityMode::Fri);
+    assert_eq!(default_proximity_mode(8192, 1023), ProximityMode::Fri);
+    // Large, but the FRI cannot prove it: n or t+1 is not a power of 2, or n < 4t+1.
+    for (n, t) in [(5000, 1023), (4096, 1000), (4096, 1365), (4096, 0), (8192, 2730), (4096, 2047)] {
+        assert_eq!(default_proximity_mode(n, t), ProximityMode::Exact, "n = {n}, t = {t}");
+    }
 }
 
 #[test]

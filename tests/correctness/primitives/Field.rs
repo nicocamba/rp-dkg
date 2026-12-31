@@ -48,8 +48,8 @@ fn prime() {
 #[test]
 fn n_and_t_parameters() {
     const { assert!(N > 3 * T, "n >= 3t+1 (asynchronous resilience)") };
-    const { assert!(N.is_power_of_two(), "n is a power of 2 (FRI domain)") };
-    const { assert!((T + 1).is_power_of_two(), "t+1 is a power of 2 (exact degree folding)") };
+    const { assert!(N.is_power_of_two(), "the default n is a power of 2, so that it runs in FRI mode too") };
+    const { assert!((T + 1).is_power_of_two(), "and so is t+1 (exact degree folding)") };
 }
 
 #[test]
@@ -85,5 +85,5 @@ fn interpolation_at_zero() {
 #[test]
 fn invalid_inputs() {
     assert!(root_of_unity(10).is_err(), "root_of_unity(10) is rejected");
-    assert!(make_evaluation_points(10).is_err(), "make_evaluation_points(10) is rejected");
+    assert!(make_evaluation_points(0).is_err(), "make_evaluation_points(0) is rejected");
 }

@@ -3,7 +3,7 @@
 //! The shares are not printed (change 21): a node never shows its share.
 //! `DKG_VERBOSE=1` narrates what happens underneath.
 
-use dkg_avss::primitives::system_parameters::{SYSTEM_PARTICIPANTS, SYSTEM_PRIME_DECIMAL};
+use dkg_avss::primitives::system_parameters::{SYSTEM_PARTICIPANTS, SYSTEM_PRIME_DECIMAL, SYSTEM_THRESHOLD};
 use dkg_avss::protocol::avss::deal::default_proximity_mode;
 use dkg_avss::runs::dkg::{DkgError, DkgFaultPlan, run_dkg};
 
@@ -12,7 +12,7 @@ fn list(ids: &[usize]) -> String {
 }
 
 fn main() -> std::process::ExitCode {
-    let mode = default_proximity_mode(SYSTEM_PARTICIPANTS);
+    let mode = default_proximity_mode(SYSTEM_PARTICIPANTS, SYSTEM_THRESHOLD);
     match run_dkg(&DkgFaultPlan::default(), mode, &mut rand::thread_rng()) {
         Ok(out) => {
             // Only public values: the prime, the accepted Dealers, who has a share.

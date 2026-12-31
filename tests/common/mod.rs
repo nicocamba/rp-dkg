@@ -4,6 +4,7 @@
 mod Common;
 pub use Common::*;
 
+pub mod AnyNSetup;
 pub mod AvssOrdersSetup;
 pub mod BivariateFriSetup;
 pub mod ByzantineScenariosSetup;

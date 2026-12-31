@@ -108,7 +108,7 @@ pub fn run_dkg<R: RngCore + CryptoRng>(
 ) -> Result<DkgOutput, DkgError> {
     let (n, t) = (SYSTEM_PARTICIPANTS, SYSTEM_THRESHOLD);
     narrate!("[DKG] System parameters: n={n}, t={t}, p={SYSTEM_PRIME_DECIMAL}");
-    let x_coords = make_evaluation_points(n).expect("n is a power of two");
+    let x_coords = make_evaluation_points(n).expect("n >= 1");
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     let mut global_shares = vec![F::from(0u64); n];
@@ -296,7 +296,7 @@ fn run_parallel<R: RngCore + CryptoRng>(
     let mut adversary =
         PlanAdversary::new(&faults.avss_participant_faults, &dealers, &zero_based(&faults.byzantine_party_ids))
             .with_consensus_faults(n, &consensus_faults);
-    let mut sim = Simulation::new(n, t, scheduler, &mut adversary).expect("n is a power of two");
+    let mut sim = Simulation::new(n, t, scheduler, &mut adversary).expect("n >= 1");
     if let Agreement::Consensus(timing) = agreement {
         sim = sim.with_consensus(timing).expect("n >= 3t+1");
     }

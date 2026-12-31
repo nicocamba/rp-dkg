@@ -153,7 +153,8 @@ fn high_coefficients_zero(c: &[F], degree: usize) -> bool {
 
 /// The same over the full domain x_k = omega^k (with the FFT, change 11): ys
 /// is a codeword if and only if its interpolation has zero coefficients above
-/// `degree`. False if ys does not have exactly n values.
+/// `degree`. False if ys does not have exactly n values. The domain must be a
+/// whole subgroup (n a power of 2, as in FRI mode); otherwise always false.
 pub fn rs_is_codeword_on_domain(domain: &Domain, ys: &[F], degree: usize) -> bool {
     domain.interpolate(ys).is_ok_and(|c| high_coefficients_zero(&c, degree))
 }
@@ -164,10 +165,10 @@ pub fn rs_is_codeword_on_domain(domain: &Domain, ys: &[F], degree: usize) -> boo
 ///  1. interpolate each row: all must have degree <= degree;
 ///  2. each coefficient column l <= degree must have degree <= degree in X.
 ///
-/// O(n^2 log n).
+/// O(n^2 log n). The domain must be a whole subgroup; otherwise always false.
 pub fn rs_is_tensor_codeword(domain: &Domain, m: &Matrix, degree: usize) -> bool {
     let n = domain.size();
-    if !m.is_square(n) {
+    if !m.is_square(n) || !domain.is_whole_subgroup() {
         return false;
     }
     let mut r = Vec::with_capacity(n);

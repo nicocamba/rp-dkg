@@ -60,7 +60,7 @@ use dkg_avss::net::{Limits, Party, PartyConfig};
 use dkg_avss::primitives::domain::make_evaluation_points;
 use dkg_avss::primitives::reed_solomon::rs_is_codeword;
 use dkg_avss::protocol::agreement::Timing;
-use dkg_avss::protocol::avss::deal::ProximityMode;
+use dkg_avss::protocol::avss::deal::{ProximityMode, default_proximity_mode};
 use dkg_avss::protocol::node::BroadcastMode;
 use dkg_avss::wire::{Reader, Writer};
 use rand::RngCore;
@@ -283,7 +283,8 @@ fn run(o: &HashMap<String, String>) -> Res<()> {
     println!("P_{id}: deployment fingerprint {print}");
     let t: usize = get(o, "t", 3)?;
     let mode = match o.get("mode").map(String::as_str) {
-        None | Some("exact") => ProximityMode::Exact,
+        None => default_proximity_mode(n, t),
+        Some("exact") => ProximityMode::Exact,
         Some("fri") => ProximityMode::Fri,
         Some(m) => return Err(format!("unknown mode {m}")),
     };

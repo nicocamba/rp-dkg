@@ -58,9 +58,16 @@ pub fn fri_query_count(n: usize, t: usize, security_bits: u32) -> Result<usize> 
     Ok(((security_bits as f64 + 3.0) / per_query_bits).ceil() as usize)
 }
 
-/// Number of rounds r = log2(k), with the conditions of [ABN23, Thm. 3].
+/// Whether the FRI can prove degree < k on n x n points: the conditions of
+/// [ABN23, Thm. 3]. Both sizes are halved in every folding, so both must be
+/// powers of 2.
+pub fn fri_supports(n: usize, k: usize) -> bool {
+    n.is_power_of_two() && k.is_power_of_two() && k >= 2 && k <= n
+}
+
+/// Number of rounds r = log2(k), with the conditions of [`fri_supports`].
 fn num_rounds(n: usize, k: usize) -> Result<usize> {
-    if !n.is_power_of_two() || !k.is_power_of_two() || k < 2 || k > n {
+    if !fri_supports(n, k) {
         return Err(Error::InvalidArgument("FRI: n and k must be powers of two with 2 <= k <= n."));
     }
     Ok(k.trailing_zeros() as usize)

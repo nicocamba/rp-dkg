@@ -6,6 +6,13 @@
 //! x and -x = omega^(n/2) x land on the same point.
 //! The point 0 is not in L, so phi(0,0) (the secret) is never handed out.
 //!
+//! **Any n (change 29).** Only the FFT and the FRI need a power of 2. For any
+//! other n, omega has order N, the next power of 2, and the points are the
+//! first n of its powers. The other N - n are only intermediate values of the
+//! FFT: they belong to no party and never leave [`Domain::evaluate`]. With n
+//! a power of 2, N = n and nothing changes. The FRI folds the whole subgroup,
+//! so it does need n = N.
+//!
 //! Difference with the C++ code: there `make_evaluation_points(n)` and the FFT
 //! recomputed omega every time (or looked it up in a static global cache).
 //! Here [`Domain`] computes omega, omega^-1, n^-1, the points and the power
@@ -48,61 +55,84 @@ pub fn root_of_unity(order: usize) -> Result<F> {
 }
 
 /// Domain {omega^0, ..., omega^(n-1)} with everything it needs precomputed.
+/// omega has order N >= n, the next power of 2 (the size of the FFT).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Domain {
     n: usize,
     omega: F,
-    n_inv: F,
-    /// points[k] = omega^k (the public x_k).
-    points: Vec<F>,
-    /// inv_points[k] = omega^-k (for the inverse FFT).
-    inv_points: Vec<F>,
+    order_inv: F,
+    /// powers[k] = omega^k, k < N. The first n are the public x_k.
+    powers: Vec<F>,
+    /// inv_powers[k] = omega^-k, k < N (for the inverse FFT).
+    inv_powers: Vec<F>,
 }
 
 impl Domain {
-    /// Fails if n is not a power of 2 or the field has no subgroup of order n.
+    /// Fails if n = 0 or the field has no subgroup of order N.
     pub fn new(n: usize) -> Result<Self> {
-        let omega = root_of_unity(n)?;
+        let order = match n.checked_next_power_of_two() {
+            Some(order) if n > 0 => order,
+            _ => return Err(Error::InvalidArgument("Domain: n is out of range.")),
+        };
+        let omega = root_of_unity(order)?;
         let omega_inv = omega.inverse().expect("omega != 0");
         let powers = |w: F| {
-            let mut v = Vec::with_capacity(n);
+            let mut v = Vec::with_capacity(order);
             let mut x = F::from(1u64);
-            for _ in 0..n {
+            for _ in 0..order {
                 v.push(x);
                 x *= w;
             }
             v
         };
-        let n_inv = F::from(n as u64).inverse().expect("n < p");
-        Ok(Domain { n, omega, n_inv, points: powers(omega), inv_points: powers(omega_inv) })
+        let order_inv = F::from(order as u64).inverse().expect("N < p");
+        Ok(Domain { n, omega, order_inv, powers: powers(omega), inv_powers: powers(omega_inv) })
     }
 
+    /// Number of points, n.
     pub fn size(&self) -> usize {
         self.n
     }
 
-    /// Generator omega (order exactly n).
+    /// Order N of omega: the size of the FFT, n rounded up to a power of 2.
+    pub fn order(&self) -> usize {
+        self.powers.len()
+    }
+
+    /// Whether the points are the whole subgroup (n is a power of 2).
+    pub fn is_whole_subgroup(&self) -> bool {
+        self.n == self.order()
+    }
+
+    /// Generator omega (order exactly N).
     pub fn omega(&self) -> F {
         self.omega
     }
 
     /// The public points x_i = omega^i, i = 0..n-1.
     pub fn points(&self) -> &[F] {
-        &self.points
+        &self.powers[..self.n]
     }
 
-    pub(crate) fn n_inv(&self) -> F {
-        self.n_inv
+    /// The N powers of omega, for the FFT.
+    pub(crate) fn powers(&self) -> &[F] {
+        &self.powers
     }
 
-    pub(crate) fn inv_points(&self) -> &[F] {
-        &self.inv_points
+    pub(crate) fn order_inv(&self) -> F {
+        self.order_inv
+    }
+
+    pub(crate) fn inv_powers(&self) -> &[F] {
+        &self.inv_powers
     }
 }
 
 /// Public points x_i = omega^i (shortcut for `Domain::new(n)?.points()`).
 pub fn make_evaluation_points(n: usize) -> Result<Vec<F>> {
-    Ok(Domain::new(n)?.points)
+    let mut points = Domain::new(n)?.powers;
+    points.truncate(n);
+    Ok(points)
 }
 
 /// Lagrange interpolation at 0 using ALL the given points:

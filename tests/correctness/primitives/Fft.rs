@@ -45,14 +45,30 @@ fn transform() {
         let short = random_vec(n.div_ceil(2));
         assert_eq!(d.evaluate(&short).unwrap(), naive_evaluate(&short, d.points()), "padded with zeros");
     }
-    assert!(Domain::new(12).is_err(), "n not a power of 2: rejected");
     assert!(Domain::new(4).unwrap().evaluate(&random_vec(5)).is_err(), "more coefficients than points: rejected");
+}
+
+/// Change 29: with any other n, the first n points of the next power of 2.
+#[test]
+fn any_number_of_points() {
+    for n in [3usize, 5, 7, 12, 14, 17, 20, 100] {
+        let (d, whole) = (Domain::new(n).unwrap(), Domain::new(n.next_power_of_two()).unwrap());
+        assert!(!d.is_whole_subgroup() && whole.is_whole_subgroup());
+        assert_eq!(d.points(), &whole.points()[..n], "the first n points of the larger domain");
+        let c = random_vec(n);
+        let v = d.evaluate(&c).unwrap();
+        assert_eq!(v, naive_evaluate(&c, d.points()), "evaluate = direct evaluation, n = {n}");
+        assert!(d.interpolate(&v).is_err(), "the inverse FFT needs the whole subgroup");
+        assert!(!rs_is_codeword_on_domain(&d, &v, n - 1), "and so does the check built on it");
+        assert!(!rs_is_tensor_codeword(&d, &Matrix::zeros(n, n), 1));
+        assert!(d.evaluate(&random_vec(n + 1)).is_err(), "more coefficients than points: rejected");
+    }
 }
 
 #[test]
 fn grid() {
     let rng = &mut rng();
-    for (n, t) in [(16, 3), (32, 7), (64, 15)] {
+    for (n, t) in [(16, 3), (32, 7), (64, 15), (14, 4), (17, 5), (20, 6)] {
         let p = rand_biv_poly_with_secret(t, rand_f(), rng);
         assert_eq!(evaluate_on_grid(&Domain::new(n).unwrap(), &p).unwrap(), naive_grid(&p, n), "n = {n}");
     }

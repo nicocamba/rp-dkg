@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::primitives::domain::Domain;
 use crate::primitives::field::{F, modulus_bytes_le, to_bytes_le};
-use crate::primitives::fri_bivariate::{FriProof, fri_prove, fri_query_count};
+use crate::primitives::fri_bivariate::{FriProof, fri_prove, fri_query_count, fri_supports};
 use crate::primitives::hygiene::secret_type;
 use crate::primitives::matrix::Matrix;
 use crate::primitives::merkle::{Commitment, Digest, MerklePath, MerkleTree, commit};
@@ -43,11 +43,22 @@ impl fmt::Display for ProximityMode {
     }
 }
 
-/// Below this n, Exact is the default (change log, change 10).
-pub const FRI_MIN_PARTICIPANTS: usize = 512;
+/// Below this n, Exact is always the default. Measured in change 29 with psi
+/// in coefficient form (t = n/4 - 1): the public Deal takes 4.3 MB against
+/// 5.3 MB with n = 2048, and 17 MB against 6.7 MB with n = 4096. The sizes
+/// cross near n = 2300, and this is the next power of 2.
+pub const FRI_MIN_PARTICIPANTS: usize = 4096;
 
-pub fn default_proximity_mode(n: usize) -> ProximityMode {
-    if n < FRI_MIN_PARTICIPANTS { ProximityMode::Exact } else { ProximityMode::Fri }
+/// Whether the parameters allow FRI mode: n and t+1 powers of 2, and
+/// n >= 4t+1 so that GetShare can decode. Exact mode only needs n >= 3t+1.
+pub fn fri_mode_supported(n: usize, t: usize) -> bool {
+    fri_supports(n, t.saturating_add(1)) && n > t.saturating_mul(4)
+}
+
+/// Fri if n is large enough for it to pay off and the parameters allow it;
+/// Exact otherwise.
+pub fn default_proximity_mode(n: usize, t: usize) -> ProximityMode {
+    if n >= FRI_MIN_PARTICIPANTS && fri_mode_supported(n, t) { ProximityMode::Fri } else { ProximityMode::Exact }
 }
 
 /// Context of an AVSS instance (stage 1). Each participant knows it on its
@@ -213,8 +224,8 @@ pub fn absorb_psi_commitments(tr: &mut Transcript, c_psi_y: &[Commitment]) {
 }
 
 /// Dealer with already chosen polynomials (the tests and the C++ comparison
-/// vectors use fixed polynomials). The points are x_i = omega^i, so n must be
-/// a power of 2, t+1 a power of 2 (FRI mode) and t+1 <= n.
+/// vectors use fixed polynomials). The points are x_i = omega^i. Any n >= t+1
+/// in exact mode (change 29); in FRI mode, n and t+1 must be powers of 2.
 pub fn deal_from_polynomials(
     phi: &BivPoly,
     r: &BivPoly,
@@ -227,6 +238,9 @@ pub fn deal_from_polynomials(
     }
     if !phi.fits_degree(t) || !r.fits_degree(t) {
         return Err(Error::InvalidArgument("Deal error: phi and r must have degree <= t in X and in Y."));
+    }
+    if ctx.proximity == ProximityMode::Fri && !fri_supports(n, t + 1) {
+        return Err(Error::InvalidArgument("Deal error: FRI mode needs n and t+1 to be powers of two."));
     }
     let domain = Domain::new(n)?;
     // A[i][j] = phi(x_i,x_j), B[i][j] = r(x_i,x_j), with the FFT (change 11).

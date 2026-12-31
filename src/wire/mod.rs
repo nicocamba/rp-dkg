@@ -31,7 +31,7 @@ pub mod header;
 use std::rc::Rc;
 
 use crate::primitives::field::F;
-use crate::primitives::fri_bivariate::{FriLayer0Opening, FriLayerOpening, FriProof};
+use crate::primitives::fri_bivariate::{FriLayer0Opening, FriLayerOpening, FriProof, fri_supports};
 use crate::primitives::merkle::{Digest, merkle_depth};
 use crate::primitives::polynomial::BivPoly;
 use crate::protocol::agreement::{MAX_VIEW, Message as ConsensusMessage, UacMessage};
@@ -75,7 +75,7 @@ impl WireParams {
     /// Rounds of the FRI: log2(t + 1).
     fn fri_rounds(&self) -> WireResult<usize> {
         let k = self.t + 1;
-        if !k.is_power_of_two() || k < 2 || k > self.n || !self.n.is_power_of_two() {
+        if !fri_supports(self.n, k) {
             return Err(WireError::WrongMode);
         }
         Ok(k.trailing_zeros() as usize)

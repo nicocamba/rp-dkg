@@ -1,12 +1,15 @@
 //! System parameters (stage 0, see Registro_de_cambios.pdf).
 //!
-//! The bivariate FRI of [ABN23, Sec. 7.3] requires:
+//! The default size of the demos and tests. The protocol takes any n and t
+//! with n >= 3t+1 (change 29), but the bivariate FRI of [ABN23, Sec. 7.3]
+//! requires:
 //!   - n a power of 2: the evaluation domain is the multiplicative subgroup
 //!     {omega^0, ..., omega^(n-1)} of order n;
 //!   - t+1 a power of 2: each folding halves the degree exactly.
 //!
 //! The paper's asynchronous AVSS requires n >= 3t+1, and the robust GetShare
-//! of FRI mode requires n >= 4t+1. n = 16, t = 3 satisfies all three.
+//! of FRI mode requires n >= 4t+1. n = 16, t = 3 satisfies all of them,
+//! so both modes can be compared with it.
 
 pub const SYSTEM_PARTICIPANTS: usize = 16;
 pub const SYSTEM_THRESHOLD: usize = 3;

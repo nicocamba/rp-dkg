@@ -6,6 +6,11 @@
 //! (omega^k)^2 runs over the domain of size n/2, it solves two problems of
 //! half the size (the same x -> x^2 folding the FRI uses).
 //! The inverse (interpolation) is the same transform with omega^-1, divided by n.
+//!
+//! When n is not a power of 2 (change 29) the transform has size N, the next
+//! one, and only the first n values are kept.
+
+use zeroize::Zeroize;
 
 use super::domain::Domain;
 use super::field::F;
@@ -62,23 +67,32 @@ impl Domain {
         if coeffs.len() > n {
             return Err(Error::InvalidArgument("NTT: more coefficients than points."));
         }
-        let mut a = coeffs.to_vec();
-        a.resize(n, F::from(0u64));
-        transform(&mut a, self.points());
+        let mut a = Vec::with_capacity(self.order());
+        a.extend_from_slice(coeffs);
+        a.resize(self.order(), F::from(0u64));
+        transform(&mut a, self.powers());
+        // The values past n belong to no party; they may come from a secret
+        // polynomial, so they are erased before being dropped.
+        a[n..].iter_mut().for_each(Zeroize::zeroize);
+        a.truncate(n);
         Ok(a)
     }
 
     /// Coefficients c_0..c_{n-1} of the unique f of degree < n with f(omega^k) = values[k].
+    /// Only when the points are the whole subgroup (n a power of 2).
     pub fn interpolate(&self, values: &[F]) -> Result<Vec<F>> {
+        if !self.is_whole_subgroup() {
+            return Err(Error::InvalidArgument("NTT: interpolation needs n to be a power of two."));
+        }
         if values.len() != self.size() {
             return Err(Error::InvalidArgument("NTT: need exactly n values."));
         }
         let mut a = values.to_vec();
         // sum_k w^(-jk) f(w^k) = n c_j.
-        transform(&mut a, self.inv_points());
-        let n_inv = self.n_inv();
+        transform(&mut a, self.inv_powers());
+        let order_inv = self.order_inv();
         for v in &mut a {
-            *v *= n_inv;
+            *v *= order_inv;
         }
         Ok(a)
     }

@@ -59,7 +59,8 @@ alternatives on cost, and choosing the lighter one when security allowed.
 ## What the protocol guarantees
 
 With `n` parties, of which at most `t` are corrupt (here `n = 16`, `t = 3`;
-the code requires `n ≥ 4t + 1` in FRI mode and `n ≥ 3t + 1` in exact mode):
+the code requires `n ≥ 3t + 1` in exact mode, for any `n`, and `n ≥ 4t + 1` in
+FRI mode, with `n` and `t + 1` powers of two):
 
 | Property | Meaning |
 |---|---|
@@ -85,11 +86,16 @@ derives a challenge `α` by Fiat–Shamir, and proves that `ψ = φ + α·r` has
 the right degree. Because `r` is random, `ψ` says nothing about `φ`. The
 degree proof has two modes:
 
-- **exact** (`n < 512`): `ψ` is published as its `(t+1)²` coefficients and
-  every party checks its own row against it. Smallest and fastest for small
-  `n`.
-- **bivariate FRI** (`n ≥ 512`): a proximity proof (Augot–Bordage–Nardi
-  §7.3), whose size grows only logarithmically.
+- **exact** (default below `n = 4096`): `ψ` is published as its `(t+1)²`
+  coefficients and every party checks its own row against it. Any `n`.
+- **bivariate FRI** (default from `n = 4096`): a proximity proof
+  (Augot–Bordage–Nardi §7.3), much larger for small `n` but slower to grow.
+  It halves the domain and the degree in every round, so `n` and `t + 1`
+  must be powers of two.
+
+The limit is measured: with `t = n/4 − 1` the public Deal takes 295 KB
+(exact) against 3.2 MB (FRI) for `n = 512`, 4.3 against 5.3 MB for
+`n = 2048`, and 17 against 6.7 MB for `n = 4096`.
 
 ```mermaid
 sequenceDiagram
@@ -173,7 +179,7 @@ Requires Rust ≥ 1.85 (edition 2024).
 ```sh
 git clone https://github.com/nicocamba/rp-dkg.git
 cd rp-dkg
-cargo test --release                       # the 326 tests
+cargo test --release                       # the 338 tests
 cargo run --release --bin dkg_demo         # a full DKG, n = 16, t = 3
 cargo run --release --bin avss_demo        # one AVSS instance
 DKG_VERBOSE=1 cargo run --release --bin dkg_demo   # narrate what happens underneath
@@ -184,6 +190,7 @@ On a real network (TCP, here on one machine):
 ```sh
 cargo run --release --bin dkg_node -- cluster                          # 16 processes, one DKG
 cargo run --release --bin dkg_node -- cluster --dkgs 3 --renew-every 2 # 3 DKGs, greeting every 2
+cargo run --release --bin dkg_node -- cluster --n 14 --t 4             # any number of nodes
 ```
 
 `cluster` writes a test deployment to `target/cluster` (addresses and public
@@ -247,12 +254,12 @@ println!("agreed dealers: {:?}", out.agreed_dealers); // shares are never printe
 
 ## How it is tested
 
-**326 tests**, none ignored, in three binaries plus unit tests:
+**338 tests**, none ignored, in three binaries plus unit tests:
 
 | Folder | Question | Tests |
 |---|---|---|
-| `tests/correctness/` | Does it work when everybody is honest? (including 16 nodes over real TCP, one of them restarting between DKGs) | 61 |
-| `tests/security/` | What if someone cheats? One file per message type an attacker controls. | 227 |
+| `tests/correctness/` | Does it work when everybody is honest? (including 16 nodes over real TCP, one of them restarting between DKGs, and any number of parties, not only powers of two) | 66 |
+| `tests/security/` | What if someone cheats? One file per message type an attacker controls. | 234 |
 | `tests/regression/` | Do past attacks stay fixed, and does Rust still match the C++ reference byte for byte? | 9 |
 | `src/` | Unit tests of internals (26), and of the `dkg_node` binary: installation, fingerprint, addresses (3) | 29 |
 
@@ -457,7 +464,7 @@ choosing. The main ones:
 
 | Question | Chosen | Main alternative, and why not |
 |---|---|---|
-| Degree proof for small `n` | exact check on `ψ`'s coefficients | FRI everywhere: about 10× larger for `n = 16` |
+| Degree proof for small `n` | exact check on `ψ`'s coefficients | FRI everywhere: a public Deal about 30× larger for `n = 16` |
 | Reliable broadcast | Bracha with digests and pull | full message in every Echo: `n` times more bytes |
 | Agreement on `Q` | UAC, signature-free, partial synchrony | asynchronous ACS with a common coin: more rounds and messages; kept as a future fallback |
 | Authentication | HQC KEM in the KK pattern | post-quantum signatures: heavier, and lattice-based ones would add a second hardness assumption |

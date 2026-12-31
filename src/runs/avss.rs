@@ -109,7 +109,7 @@ pub fn run_avss<R: RngCore + CryptoRng>(rng: &mut R) -> Result<AvssOutput, AvssE
     let ctx = AvssSessionContext {
         session_id: new_session_id(rng),
         dealer_index: 0,
-        proximity: default_proximity_mode(SYSTEM_PARTICIPANTS),
+        proximity: default_proximity_mode(SYSTEM_PARTICIPANTS, SYSTEM_THRESHOLD),
     };
     let secret = random_element(rng);
     run_avss_with_secret(secret, &ctx, &AvssFaultPlan::default(), rng)
