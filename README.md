@@ -14,10 +14,11 @@ This is the implementation of the research project *Post-Quantum Secret Key
 Sharing: Algebraic Constructions and Applications to Resource-constrained
 Environments* (ISAE-SUPAERO).
 
-> **Status: research prototype.** The whole protocol runs, with every message
-> encoded to bytes and sealed with post-quantum channels, but all parties
-> live in one process and a simulator plays the network. It has not been
-> reviewed by a third party and must not be used to protect real secrets.
+> **Status: research prototype.** The whole protocol runs on a real network:
+> each party is its own process and talks to the others over TCP, with every
+> message sealed by post-quantum channels. So far it has only been run on one
+> machine. It has not been reviewed by a third party and must not be used to
+> protect real secrets.
 
 ---
 
@@ -88,6 +89,7 @@ degree proof has two modes:
 
 - **exact** (default below `n = 4096`): `ψ` is published as its `(t+1)²`
   coefficients and every party checks its own row against it. Any `n`.
+  GoSSamer uses a similar check.
 - **bivariate FRI** (default from `n = 4096`): a proximity proof
   (Augot–Bordage–Nardi §7.3), much larger for small `n` but slower to grow.
   It halves the domain and the degree in every round, so `n` and `t + 1`
@@ -95,7 +97,17 @@ degree proof has two modes:
 
 The limit is measured: with `t = n/4 − 1` the public Deal takes 295 KB
 (exact) against 3.2 MB (FRI) for `n = 512`, 4.3 against 5.3 MB for
-`n = 2048`, and 17 against 6.7 MB for `n = 4096`.
+`n = 2048`, and 17 against 6.7 MB for `n = 4096`. The two sizes cross at
+`n ≈ 2300`. In computing time the exact mode was faster at every size
+measured, so for the small groups this project aims at it is always the
+better choice.
+
+**Any number of parties.** The evaluation points are powers of a root of
+unity, and the FFT works on `N` of them, with `N` a power of two. In exact
+mode, when `n` is not a power of two, `N` is the next one and the parties
+take the first `n` points. The other `N − n` values belong to nobody and the
+Dealer erases them. Messages do not grow; only the Dealer works more
+(0.18 ms for `n = 17`, against 0.11 ms for `n = 16`).
 
 ```mermaid
 sequenceDiagram
@@ -109,14 +121,16 @@ sequenceDiagram
     Pi->>Pj: Echo: φ(x_i, x_j), r(x_i, x_j) + Merkle paths
     Note over Pj: checks each Echo against P_i's row roots
     Pj->>Pi: Ready (enough valid Echo, or t+1 Ready)
-    Note over Pi: with 2t+1 Ready: decode φ(X, x_i) from the Echo values
+    Note over Pi: with 2t+1 Ready: rebuild φ(X, x_i) from the Echo values
 ```
 
 The public part of the Deal goes through **Bracha's reliable broadcast**
 (with digests and a pull for parties that miss it), so a dealer that shows
 different Deals to different parties cannot split the honest parties.
-Shares are decoded with **online Berlekamp–Welch**, so wrong values sent by
-corrupt parties are corrected rather than trusted.
+In exact mode an Echo that passes its checks is right, so a party
+interpolates its share from `t + 1` of them. In FRI mode a few wrong values
+could pass (the proof shows proximity, not equality), so shares are decoded
+with **online Berlekamp–Welch**, which corrects them.
 
 ### The DKG on top
 
@@ -139,22 +153,28 @@ Partial synchrony (Dwork–Lynch–Stockmeyer): before an unknown time *GST*
 the network may delay messages arbitrarily; after it, every message arrives
 within `Δ`. Safety holds always; only termination waits for GST.
 
-On a real network anyone who can reach a node may open connections and
-claim to be any party. Who is who is decided only by cryptography (a
-completed HQC greeting, or a message that opens with the pair's channel); a
-connection gets no protocol message until it proves it, and what a stranger
-can make a node spend (memory, HQC work, connections) is bounded: at most
-one packet per connection waits to be processed, however fast it is sent.
-The worst it can do is delay, like a slow network.
+On a real network a node accepts connections only from the installed
+addresses, but an address proves nothing by itself. Who is who is decided
+only by cryptography (a completed HQC greeting, or a message that opens with
+the pair's channel); a connection gets no protocol message until it proves
+it, and what a stranger can make a node spend (memory, HQC work,
+connections) is bounded: a greeting without a valid tag is dropped before
+any HQC work, and at most one packet per connection waits to be processed,
+however fast it is sent. The worst it can do is delay, like a slow network.
 
 ### Private, authenticated channels
 
-Every pair of parties talks over a channel built only from post-quantum,
-standardised primitives:
+Every pair of parties talks over a channel built only from post-quantum
+primitives chosen by NIST: HQC (its standard is still in preparation) and
+Ascon (already a standard).
 
 - **Handshake:** HQC-128 in the KK pattern of Post-Quantum Noise. Each party
   has a long-term HQC key installed before deployment, and the KEM itself
   authenticates both ends, so **no signature scheme is needed**.
+- **Greeting tags:** each pair also shares a key that only tags its
+  greetings. A forged one is rejected with one MAC (≈ 3 µs) instead of
+  ≈ 0.8 ms of HQC work. The key is made once, before launch (see
+  [Quick start](#quick-start)).
 - **Messages:** Ascon-AEAD128 (NIST SP 800-232, designed for constrained
   devices) with counter nonces, a replay filter and a key ratchet.
 - **Renewal:** every pair greets once at deployment, all keys ratchet after
@@ -174,7 +194,7 @@ instance or receiver.
 
 ## Quick start
 
-Requires Rust ≥ 1.85 (edition 2024).
+Requires Rust ≥ 1.89 (needed by the `hqc-kem` crate).
 
 ```sh
 git clone https://github.com/nicocamba/rp-dkg.git
@@ -190,13 +210,15 @@ On a real network (TCP, here on one machine):
 ```sh
 cargo run --release --bin dkg_node -- cluster                          # 16 processes, one DKG
 cargo run --release --bin dkg_node -- cluster --dkgs 3 --renew-every 2 # 3 DKGs, greeting every 2
-cargo run --release --bin dkg_node -- cluster --n 14 --t 4             # any number of nodes
+cargo run --release --bin dkg_node -- cluster --n 14 --t 4 --dir target/cluster14   # any number of nodes
 ```
 
 `cluster` writes a test deployment to `target/cluster` (addresses and public
-keys of all nodes, each node's private seed, and its pair keys), starts 16 `dkg_node run`
-processes and checks that they agree on `Q` and that their shares lie on one
-polynomial of degree `t`. Each node can also be started alone with
+keys of all nodes, each node's private seed, and its pair keys), starts one
+`dkg_node run` process per node and checks that they agree on `Q` and that
+their shares lie on one polynomial of degree `t`. If the folder already has a
+deployment, `cluster` uses it and ignores `--n`: for another number of nodes,
+give another `--dir`. Each node can also be started alone with
 `dkg_node run --dir DIR --id I`, for example on different machines with
 `keygen --host`. A node that restarts joins again at DKG `k` with
 `--first-dkg k`.
@@ -339,26 +361,26 @@ sh tools/cpp_exporter/generate.sh ../rp-dkg-cpp
 |---|---|---|
 | Deal (dealer side) | ≈ 0.1 ms | ≈ 0.35 ms |
 | Verify a Deal (one party) | ≈ 0.02 ms | ≈ 0.45 ms |
-| Public Deal / private row / Echo / Ready | 1281 / 513 / 289 / 1 B | larger proof |
+| Public Deal | 1.3 KB | 42 KB |
 
 A **complete DKG** (16 parallel AVSS, broadcast, consensus) exchanges
-18 192 messages. In exact mode that is **2.26 MB in total, ≈ 141 KB sent per
+18 192 messages. In exact mode (private row 513 B, Echo 289 B, Ready 1 B) that is **2.26 MB in total, ≈ 141 KB sent per
 party**, once sealed (26 bytes per message: instance, counter, tag;
 +23 % over unsealed messages).
 
 Channel setup: one HQC greeting per pair, 120 pairs, 1.87 MB in total
-(≈ 117 KB per party, ≈ 10 ms of HQC per pair). With renewal every 10 DKGs
+(≈ 117 KB per party, ≈ 1.9 ms of HQC per pair). With renewal every 10 DKGs
 this adds about 11 % to the traffic of each DKG.
 
-The consensus adds only `n²` short messages in the good case; with 3 silent
-leaders it sends about 9 times more messages until an honest leader is
-reached.
+The consensus is cheap in the good case: 1 552 of those messages and 9 KB.
+With 3 silent leaders it sends about 18 times more messages until an honest
+leader is reached, which adds about 8 % to the bytes of the DKG.
 
 Over **real TCP** on one machine (16 nodes in 16 processes): every node has
 its share after ≈ 0.25 s (threads) to ≈ 0.7 s (processes), with ≈ 4.5 MB
 sent in total, of which ≈ 1.9 MB are the 120 greetings. A DKG that reuses
-the channels of the previous one takes about a third of the time and half
-the bytes.
+the channels of the previous one takes a third of the time or less, and
+about half the bytes.
 
 ### The whole protocol, sub-protocol by sub-protocol
 
@@ -384,7 +406,7 @@ code:
 
 | Network (one-way delay, uplink) | DKG with greetings | Next DKGs |
 |---|---|---|
-| none (compute only) | 20 ms | 2.7 ms |
+| none (compute only) | 20 ms | 3 ms |
 | LAN (0.25 ms, 1 Gbit/s) | 21 ms | 4 ms |
 | same country (10 ms, 100 Mbit/s) | 138 ms | 108 ms |
 | same continent (25 ms) | 329 ms | 267 ms |
@@ -407,23 +429,26 @@ src/
     field.rs           F_p, p = 2^128 - 2^68 - 2^67 - 2^66 + 1 (FFT-friendly)
     domain.rs, ntt.rs  roots of unity, FFT, evaluation on a grid
     polynomial.rs      Poly, BivPoly
+    matrix.rs          rectangular matrices of field elements
     merkle.rs          SHA-256, position-bound Merkle trees
     transcript.rs      Fiat–Shamir
     reed_solomon.rs    online Berlekamp–Welch, degree checks
     fri_bivariate.rs   bivariate FRI
     hygiene.rs         secret_type!: hidden Debug, wipe on drop
+    system_parameters.rs  default n, t and security level
   channel/             layer 1: private, authenticated links
     kem.rs             HQC-128 identities and keys
     handshake.rs       KK handshake
+    pairkey.rs         one key per pair, sealed in HQC boxes, to tag greetings
     session.rs         Ascon-AEAD128, counters, replay filter, ratchet
     mesh.rs            the channels of every pair, renewal every K DKGs
-  protocol/            layers 2–5: what each party runs
+  protocol/            layers 2–5 and 7: what each party runs
     broadcast.rs       Bracha reliable broadcast with digests and pull
     avss/deal.rs       the dealer
     avss/getshare.rs   verification, Echo, Ready, share reconstruction
     agreement/         UAC: adopt-commit and the view-based consensus
     dkg.rs             input, validity of Q, global share
-    node.rs            one party: all of the above, messages in, messages out
+    node.rs            layer 7, one party: all of the above, messages in, messages out
   wire/                layer 6: strict byte encoding and sealed header
   net/                 layer 8: one party on a real network
     packet.rs          Hello, Answer, Finish, Sealed, Ping: strict, bounded; greetings tagged
@@ -464,7 +489,7 @@ choosing. The main ones:
 
 | Question | Chosen | Main alternative, and why not |
 |---|---|---|
-| Degree proof for small `n` | exact check on `ψ`'s coefficients | FRI everywhere: a public Deal about 30× larger for `n = 16` |
+| Degree proof below `n = 4096` | exact check on `ψ`'s coefficients | FRI everywhere: a public Deal about 30× larger for `n = 16`, slower to compute at every size measured, and only for powers of two |
 | Reliable broadcast | Bracha with digests and pull | full message in every Echo: `n` times more bytes |
 | Agreement on `Q` | UAC, signature-free, partial synchrony | asynchronous ACS with a common coin: more rounds and messages; kept as a future fallback |
 | Authentication | HQC KEM in the KK pattern | post-quantum signatures: heavier, and lattice-based ones would add a second hardness assumption |
@@ -512,6 +537,8 @@ choosing. The main ones:
   about 120 ms during the attack). A corrupt participant can still delay
   its own greetings with the parties above it, and someone on the path can
   drop or relay packets (outside the network assumption).
+- **FRI mode needs powers of two** (`n` and `t + 1`). How to lift this has not
+  been studied; larger groups that do not fit use the exact mode.
 - **Traffic analysis.** Message sizes reveal the message type (and so the
   progress of the protocol); they are not padded.
 - **Network assumption.** The network of the mission (direct links, relays
@@ -520,6 +547,12 @@ choosing. The main ones:
   are not DKG parties. The DKG never trusts the network with secrecy or
   integrity: channels are end-to-end, and a failing network can stall the
   DKG but not make it output a wrong key.
+- **Outside this project.** The DKG ends when every party holds its share. It
+  assumes an authentic list of public keys and at most `t` compromised
+  parties: adding, replacing and removing nodes or their keys belongs to
+  whoever runs the mission. Using the key without rebuilding it (deriving
+  other keys from it, or threshold decryption) is a protocol on top, left as
+  future work.
 - **Not constant-time.** Neither this code nor its dependencies have been
   checked against timing or power side channels.
 - **Best-effort wiping.** Stored secrets are wiped on drop, but temporary
@@ -550,8 +583,9 @@ each one is now a regression test (`tests/regression/ProofsOfConcept.rs`).
 
 ## References
 
-- D. Augot, O. Blazy, H. Delavenne, B. Mallordy. *Bivariate Proximity Test-Based Asynchronous Verifiable Secret Sharing.* AFRICACRYPT 2025.
+- D. Augot, O. Blazy, H. Delavenne, L.-B. Mallordy. *Bivariate Proximity Test-Based Asynchronous Verifiable Secret Sharing.* AFRICACRYPT 2025.
 - D. Augot, S. Bordage, J. Nardi. *Efficient Multivariate Low-Degree Tests via Interactive Oracle Proofs of Proximity for Polynomial Codes.* Designs, Codes and Cryptography 91(3), 2023 (bivariate FRI, §7.3).
+- Xing et al. *GoSSamer.* IEEE S&P 2026, IACR ePrint 2025/1516 (a similar exact check).
 - E. Ben-Sasson, I. Bentov, Y. Horesh, M. Riabzev. *Fast Reed–Solomon Interactive Oracle Proofs of Proximity.* ICALP 2018.
 - E. Ben-Sasson, D. Carmon, Y. Ishai, S. Kopparty, S. Saraf. *Proximity Gaps for Reed–Solomon Codes.* J. ACM 70(5), 2023.
 - M. Ben-Or, R. Canetti, O. Goldreich. *Asynchronous Secure Computation.* STOC 1993 (online error correction).
